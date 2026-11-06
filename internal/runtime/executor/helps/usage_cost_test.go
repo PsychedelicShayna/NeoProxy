@@ -66,3 +66,25 @@ func TestUsageTariffSwitchesToLongContextRates(t *testing.T) {
 		t.Errorf("past the threshold: %v, want long-context rates (142e-6)", got)
 	}
 }
+
+// A served model no registered row knows (a new model the catalog has not
+// caught up with) is priced from the live models.dev reference.
+func TestUsageCostFallsBackToTheLiveReference(t *testing.T) {
+	payload := []byte(`{"groq":{"models":{"live-only-model":{"tool_call":true,"limit":{"context":131072,"output":8192},"cost":{"input":3,"output":4}}}}}`)
+	if !registry.SetLiveModelsDevReferences(payload) {
+		t.Fatal("fixture payload did not parse")
+	}
+	detail := usage.Detail{TokenBreakdown: usage.TokenBreakdown{
+		SchemaVersion: usage.TokenAccountingSchemaVersion,
+		Quality:       usage.TokenAccountingQualityComplete,
+		TotalTokens:   2_000_000,
+		Input:         usage.TokenInputBreakdown{TotalTokens: 1_000_000, UncachedTokens: 1_000_000},
+		Output:        usage.TokenOutputBreakdown{TotalTokens: 1_000_000, NonReasoningTokens: 1_000_000},
+	}}
+	reporter := &UsageReporter{provider: "usage-cost-live", model: "requested-model"}
+	reporter.SetResponseModel("live-only-model")
+	record := reporter.buildRecord(detail, false)
+	if record.CostModel != "live-only-model" || math.Abs(record.CostUSD-7) > 1e-9 {
+		t.Fatalf("cost %v priced as %q, want 7 as live-only-model", record.CostUSD, record.CostModel)
+	}
+}
