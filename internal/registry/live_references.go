@@ -2,30 +2,53 @@ package registry
 
 import "sync/atomic"
 
-// liveReferences is the models.dev reference map refreshed at runtime: the
-// limits and token tariffs NeoPi's loadModelsDevReferences resolves for each
-// model id across every provider descriptor.
-var liveReferences atomic.Pointer[map[string]*NeoPiModel]
+// liveReferenceSet is the models.dev catalog refreshed at runtime, as NeoPi's
+// loadModelsDevReferences maps it: one reference per model id across every
+// provider descriptor, and each provider's own rows.
+type liveReferenceSet struct {
+	byID       map[string]*NeoPiModel
+	byProvider map[string]map[string]*NeoPiModel
+}
+
+var liveReferences atomic.Pointer[liveReferenceSet]
 
 // SetLiveModelsDevReferences replaces the live references with those of a
 // fetched models.dev payload. A payload that does not parse keeps the
 // previous references and reports false.
 func SetLiveModelsDevReferences(payload []byte) bool {
-	references := neoPiModelsDevGlobalReferences(payload)
-	if references == nil {
+	rows := neoPiModelsDevMapAll(payload)
+	if rows == nil {
 		return false
 	}
-	liveReferences.Store(&references)
+	set := &liveReferenceSet{byID: neoPiReferencesByID(rows), byProvider: map[string]map[string]*NeoPiModel{}}
+	for _, row := range rows {
+		if set.byProvider[row.Provider] == nil {
+			set.byProvider[row.Provider] = map[string]*NeoPiModel{}
+		}
+		if _, seen := set.byProvider[row.Provider][row.ID]; !seen {
+			set.byProvider[row.Provider][row.ID] = row
+		}
+	}
+	liveReferences.Store(set)
 	return true
 }
 
 // LiveReference returns the live reference row for id, or nil.
 func LiveReference(id string) *NeoPiModel {
-	references := liveReferences.Load()
-	if references == nil {
+	set := liveReferences.Load()
+	if set == nil {
 		return nil
 	}
-	return (*references)[id]
+	return set.byID[id]
+}
+
+// liveProviderReference returns provider's own live row for id, or nil.
+func liveProviderReference(provider, id string) *NeoPiModel {
+	set := liveReferences.Load()
+	if set == nil || provider == "" {
+		return nil
+	}
+	return set.byProvider[provider][id]
 }
 
 // EnrichWithLiveReference fills what a model's own source left unknown from
@@ -64,6 +87,35 @@ func EnrichWithLiveReference(info *ModelInfo) {
 		if cost, ok := reference.TokenCost(); ok {
 			row.SetTokenCost(cost)
 		}
+	}
+	info.NeoPi = row
+}
+
+// RefreshBundledFromLiveReference updates a row that came only from the
+// bundled catalog (no provider listing vouched for it) with its own
+// provider's live models.dev values: limits and tariff change upstream, and
+// a fresher list price beats a frozen bundle. Only the same provider's row is
+// used, never another provider's price for the same id; fields the live row
+// leaves unknown keep their bundled values. info is modified in place.
+func RefreshBundledFromLiveReference(info *ModelInfo) {
+	if info == nil || info.NeoPi == nil {
+		return
+	}
+	reference := liveProviderReference(info.NeoPi.Provider, info.ID)
+	if reference == nil {
+		return
+	}
+	row := info.NeoPi.Clone()
+	if reference.ContextWindow > 0 {
+		row.ContextWindow = reference.ContextWindow
+		info.ContextLength, info.MaxContextLength = reference.ContextWindow, reference.ContextWindow
+	}
+	if reference.MaxTokens > 0 {
+		row.MaxTokens = reference.MaxTokens
+		info.MaxCompletionTokens = reference.MaxTokens
+	}
+	if cost, ok := reference.TokenCost(); ok {
+		row.SetTokenCost(cost)
 	}
 	info.NeoPi = row
 }
