@@ -146,19 +146,21 @@ func TestUsageCostKeepsTheSelectedRowForItsWireModel(t *testing.T) {
 
 // A served model no registered row knows (a new model the catalog has not
 // caught up with) is priced from its serving provider's live models.dev
-// reference, never another provider's.
+// reference, never another provider's; a native Claude account serves
+// Anthropic's models.
 func TestUsageCostFallsBackToTheLiveReference(t *testing.T) {
-	payload := []byte(`{"groq":{"models":{"live-only-model":{"tool_call":true,"limit":{"context":131072,"output":8192},"cost":{"input":3,"output":4}}}}}`)
+	payload := []byte(`{"groq":{"models":{"live-only-model":{"tool_call":true,"limit":{"context":131072,"output":8192},"cost":{"input":3,"output":4}}}},` +
+		`"anthropic":{"models":{"claude-live-only":{"tool_call":true,"limit":{"context":200000,"output":8192},"cost":{"input":5,"output":25}}}}}`)
 	if !registry.SetLiveModelsDevReferences(payload) {
 		t.Fatal("fixture payload did not parse")
 	}
 	detail := completeDetail(1_000_000, 0, 0, 1_000_000)
 	for _, tc := range []struct {
-		provider, wantModel string
-		wantCost            float64
-	}{{"groq", "live-only-model", 7}, {"cerebras", "", 0}} {
+		provider, served, wantModel string
+		wantCost                    float64
+	}{{"groq", "live-only-model", "live-only-model", 7}, {"cerebras", "live-only-model", "", 0}, {"claude", "claude-live-only", "claude-live-only", 30}} {
 		reporter := &UsageReporter{provider: tc.provider, model: "requested-model"}
-		reporter.SetResponseModel("live-only-model")
+		reporter.SetResponseModel(tc.served)
 		if record := reporter.buildRecord(detail, false); record.CostModel != tc.wantModel || math.Abs(record.CostUSD-tc.wantCost) > 1e-9 {
 			t.Errorf("%s: cost %v priced as %q, want %v as %q", tc.provider, record.CostUSD, record.CostModel, tc.wantCost, tc.wantModel)
 		}

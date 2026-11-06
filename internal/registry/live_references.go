@@ -42,11 +42,19 @@ func LiveReference(id string) *NeoPiModel {
 	return set.byID[id]
 }
 
+// liveProviderAliases maps a NeoProxy provider key to the live catalog's
+// provider where the two names differ: native Claude accounts serve
+// Anthropic's models.
+var liveProviderAliases = map[string]string{"claude": "anthropic"}
+
 // liveProviderReference returns provider's own live row for id, or nil.
 func liveProviderReference(provider, id string) *NeoPiModel {
 	set := liveReferences.Load()
 	if set == nil || provider == "" {
 		return nil
+	}
+	if alias, ok := liveProviderAliases[provider]; ok {
+		provider = alias
 	}
 	return set.byProvider[provider][id]
 }

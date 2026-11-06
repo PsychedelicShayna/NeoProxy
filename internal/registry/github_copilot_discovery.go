@@ -105,6 +105,12 @@ func githubCopilotMap(entry gjson.Result, requestBaseURL string, bundled map[str
 		neoPiPositive(limits.Get("max_prompt_tokens"), windowFallback)))
 	maxTokens := neoPiPositive(limits.Get("max_output_tokens"), neoPiPositive(entry.Get("max_completion_tokens"),
 		neoPiPositive(limits.Get("max_non_streaming_output_tokens"), outputFallback)))
+	// What the listing left to the bundled reference.
+	var inherited listingProvenance
+	inherited.contextWindow = reference != nil && reference.ContextWindow > 0 && neoPiPositive(limits.Get("max_context_window_tokens"),
+		neoPiPositive(entry.Get("context_length"), neoPiPositive(limits.Get("max_prompt_tokens"), 0))) == 0
+	inherited.maxTokens = reference != nil && reference.MaxTokens > 0 && neoPiPositive(limits.Get("max_output_tokens"),
+		neoPiPositive(entry.Get("max_completion_tokens"), neoPiPositive(limits.Get("max_non_streaming_output_tokens"), 0))) == 0
 	name := defaults.name
 	if reference != nil {
 		name = reference.Name
@@ -187,12 +193,19 @@ func githubCopilotMap(entry gjson.Result, requestBaseURL string, bundled map[str
 	if api == neopicompat.APIOpenAICompletions {
 		base.compat = map[string]any{"supportsStore": false, "supportsDeveloperRole": false, "supportsReasoningEffort": false}
 	}
+	// A tier states input and output (and cache reads when it has them);
+	// cache writes, and every leg without a tier, are the bundled
+	// reference's.
+	tierProvenance := func(tier githubCopilotPriceTier) {
+		inherited.input, inherited.output, inherited.cacheRead, inherited.cacheWrite = false, false, !tier.hasCache, true
+	}
 	if cost, ok := githubCopilotTierCost(defaultTier, hasDefaultTier, base.cost.CacheWrite); ok {
 		base.cost = cost
-	} else {
-		// The bundled reference's price, which the listing did not state.
-		base.costInherited = reference != nil
+		tierProvenance(defaultTier)
+	} else if reference != nil {
+		inherited.inheritCost()
 	}
+	base.inherited = inherited
 	// createCopilotLongContextVariant: the long tier as a local sibling that
 	// keeps the upstream id on the wire.
 	if hasLongTier && longTier.hasContextMax && longTier.contextMax > 0 && contextWindow > 0 && maxTokens > 0 {
@@ -202,8 +215,12 @@ func githubCopilotMap(entry gjson.Result, requestBaseURL string, bundled map[str
 			long.input, long.thinking = slices.Clone(base.input), base.thinking.Clone()
 			long.id, long.requestModelID = base.id+githubCopilotLongContextIDSuffix, base.id
 			long.name, long.contextWindow = base.name+githubCopilotLongContextNameSuffix, variantWindow
+			long.inherited.contextWindow = false
 			if cost, ok := githubCopilotTierCost(longTier, true, base.cost.CacheWrite); ok {
-				long.cost, long.costInherited = cost, false
+				long.cost = cost
+				tierProvenance(longTier)
+				long.inherited.input, long.inherited.output, long.inherited.cacheRead, long.inherited.cacheWrite =
+					inherited.input, inherited.output, inherited.cacheRead, inherited.cacheWrite
 			}
 			variant = &long
 		}
@@ -299,10 +316,8 @@ func GitHubCopilotListing(requestBaseURL string, body []byte) ([]*ModelInfo, err
 			}
 			continue
 		}
-		row.provenance = &listingProvenance{}
-		if specs[i].costInherited {
-			row.provenance.inheritCost()
-		}
+		inherited := specs[i].inherited
+		row.provenance = &inherited
 		built = append(built, row)
 		builtSpecs[row.ID] = &specs[i]
 	}

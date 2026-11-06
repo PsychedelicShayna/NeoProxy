@@ -217,9 +217,19 @@ func responsesDiscoveredRow(provider string, entry DiscoveredResponsesModel) *Ne
 		if entry.MaxCompletionTokens > 0 {
 			row.MaxTokens = entry.MaxCompletionTokens
 		}
+		row.provenance = responsesListingProvenance(entry)
 		return row
 	}
 	return responsesUnseededRow(provider, entry)
+}
+
+// responsesListingProvenance is what a Responses roster entry states itself:
+// its positive limits. Everything else (the reference's or template's
+// limits, and every price) is the bundled catalog's.
+func responsesListingProvenance(entry DiscoveredResponsesModel) *listingProvenance {
+	from := bundledProvenance
+	from.contextWindow, from.maxTokens = entry.ContextLength <= 0, entry.MaxCompletionTokens <= 0
+	return &from
 }
 
 // responsesUnseededRow is a roster id with no reference: fetchOpenAICompatibleModels'
@@ -248,6 +258,7 @@ func responsesUnseededRow(provider string, entry DiscoveredResponsesModel) *NeoP
 				row.MaxTokens = entry.MaxCompletionTokens
 			}
 		}
+		row.provenance = responsesListingProvenance(entry)
 		return row
 	}
 	templates := responsesNeoPiCatalogs.Templates[provider]
@@ -273,6 +284,7 @@ func responsesUnseededRow(provider string, entry DiscoveredResponsesModel) *NeoP
 	row := template.Clone()
 	row.ID = entry.ID
 	row.Name = name
+	row.provenance = responsesListingProvenance(entry)
 	return row
 }
 

@@ -125,11 +125,11 @@ type neoPiSpec struct {
 	// baseURL is the spec's own endpoint when its mapper routes it off the
 	// provider's listing base (ZenMux's Anthropic route); empty is that base.
 	baseURL string
-	// cost is the spec's token tariff (zero for a bare listing row);
-	// costInherited marks one a mapper took from the bundled catalog rather
-	// than the listing.
-	cost          NeoPiCost
-	costInherited bool
+	// cost is the spec's token tariff (zero for a bare listing row).
+	cost NeoPiCost
+	// inherited marks the values a mapper took from the bundled catalog
+	// rather than the listing.
+	inherited listingProvenance
 	// omitMaxOutputTokens is the spec's omitMaxOutputTokens (ollama-chat).
 	omitMaxOutputTokens bool
 }
@@ -545,34 +545,19 @@ func neoPiListingSpecs(provider, baseURL string, entries []gjson.Result, modelsD
 	}
 	index := map[string]int{}
 	thinkingBases := map[string]bool{}
-	for _, entry := range entries {
-		defaults := neoPiDefaultSpec(entry)
-		reference := neoPiBundledRow(provider, defaults.id)
-		if catalog, ok := NeoPiCompletionsProvider(provider); ok && strings.HasPrefix(provider, "xiaomi-token-plan-") && !slices.Contains(catalog.Seeds, defaults.id) {
-			// xiaomiModelManagerOptions references xiaomi's bundled rows,
-			// tariffs included; only the region's own seeds take precedence.
-			reference = neoPiBundledRow("xiaomi", defaults.id)
-		}
-		var spec neoPiSpec
+	// mapEntry is the provider's mapper and filter for one entry; ok is false
+	// for an entry the provider drops.
+	mapEntry := func(entry gjson.Result, defaults neoPiSpec, reference *NeoPiModel) (spec neoPiSpec, ok bool) {
 		switch provider {
 		case "moonshot":
 			spec = neoPiMapMoonshot(entry, defaults, reference)
 		case "nanogpt":
 			spec = neoPiMapNanoGpt(entry, defaults, reference)
-			if at := neoPiNanoGptThinkingSuffix(spec.id); at >= 0 {
-				// Thinking variants are dropped; their base id is marked
-				// reasoning-capable.
-				thinkingBases[spec.id[:at]] = true
-				continue
-			}
-			if !neoPiIsLikelyNanoGptText(spec.id) {
-				continue
-			}
 		case "alibaba-token-plan":
 			spec = neoPiMapAlibaba(defaults)
 			normalized := strings.ToLower(strings.TrimSpace(spec.id))
 			if normalized == "" || neoPiExcludedModel("alibaba-token-plan", normalized) {
-				continue
+				return spec, false
 			}
 		case "zhipu-coding-plan":
 			spec = neoPiMapZhipuCodingPlan(defaults)
@@ -585,40 +570,33 @@ func neoPiListingSpecs(provider, baseURL string, entries []gjson.Result, modelsD
 		case "sambanova":
 			spec = neoPiMapSambaNova(entry, defaults)
 			if neoPiExcludedModel("sambanova", spec.id) {
-				continue
+				return spec, false
 			}
 		case "synthetic":
 			spec = neoPiMapSynthetic(entry, defaults, reference)
 		case "coralbricks":
-			var ok bool
 			if spec, ok = neoPiMapCoralbricks(entry, defaults, reference); !ok {
-				continue
+				return spec, false
 			}
 		case "inception":
-			var ok bool
 			if spec, ok = neoPiMapInception(entry, defaults, reference); !ok {
-				continue
+				return spec, false
 			}
 		case "novita":
 			spec = neoPiMapNovita(entry, defaults, reference)
 			if !neoPiNovitaListed(entry, spec.id) {
-				continue
+				return spec, false
 			}
 		case "deepinfra":
-			var ok bool
 			if spec, ok = neoPiMapDeepinfra(entry); !ok {
-				continue
-			}
-			if _, dup := index[spec.id]; dup {
-				// fetchDeepinfraModels keeps the first row of an id.
-				continue
+				return spec, false
 			}
 		case "venice":
 			spec = neoPiMapVenice(entry, defaults, reference)
 		case "stepfun":
 			spec = neoPiMapStepfun(entry, defaults, reference)
 			if !neoPiStepfunChat(spec.id) {
-				continue
+				return spec, false
 			}
 		case "helmcode":
 			// NeoPi lends an unbundled id the metadata of the Anthropic,
@@ -626,12 +604,12 @@ func neoPiListingSpecs(provider, baseURL string, entries []gjson.Result, modelsD
 			// carried here, so such an id maps like any unknown id.
 			spec = neoPiMapWithBundledReference(entry, defaults, reference)
 			if neoPiExcludedModel("helmcode", spec.id) {
-				continue
+				return spec, false
 			}
 		case "xiaomi", "xiaomi-token-plan-sgp", "xiaomi-token-plan-ams", "xiaomi-token-plan-cn":
 			spec = neoPiMapXiaomiTokenPlan(entry, defaults, reference)
 			if neoPiExcludedModel(provider, spec.id) {
-				continue
+				return spec, false
 			}
 		case "yolo-auto":
 			spec = neoPiMapYoloAuto(entry, defaults, reference)
@@ -643,7 +621,7 @@ func neoPiListingSpecs(provider, baseURL string, entries []gjson.Result, modelsD
 			spec = neoPiMapWithBundledReference(entry, defaults, reference)
 			normalized := strings.ToLower(strings.TrimSpace(spec.id))
 			if normalized == "" || neoPiExcludedModel("aimlapi", normalized) {
-				continue
+				return spec, false
 			}
 		case "singularityapi-dev":
 			spec = neoPiMapSingularityApi(entry, defaults)
@@ -660,7 +638,7 @@ func neoPiListingSpecs(provider, baseURL string, entries []gjson.Result, modelsD
 			// isLikelySiliconFlowChatModelId: both regions share SiliconFlow's
 			// exclusion rules for embeddings and generators.
 			if normalized := strings.ToLower(strings.TrimSpace(defaults.id)); normalized == "" || neoPiExcludedModel("siliconflow", normalized) {
-				continue
+				return spec, false
 			}
 			spec = neoPiMapSiliconFlow(entry, defaults, modelsDev)
 		case "vllm":
@@ -672,12 +650,54 @@ func neoPiListingSpecs(provider, baseURL string, entries []gjson.Result, modelsD
 		case "commandcode":
 			// A listed seed id gives way to the seed NeoPi appends (TypeSafe
 			// Jev, a judge on its own route, which no chat port serves).
-			if catalog, ok := NeoPiCompletionsProvider(provider); ok && slices.Contains(catalog.Seeds, defaults.id) {
-				continue
+			if catalog, found := NeoPiCompletionsProvider(provider); found && slices.Contains(catalog.Seeds, defaults.id) {
+				return spec, false
 			}
 			spec = neoPiMapCommandCode(entry, defaults, baseURL)
 		default:
 			spec = neoPiMapWithBundledReference(entry, defaults, reference)
+		}
+		return spec, true
+	}
+	for _, entry := range entries {
+		defaults := neoPiDefaultSpec(entry)
+		reference := neoPiBundledRow(provider, defaults.id)
+		if catalog, ok := NeoPiCompletionsProvider(provider); ok && strings.HasPrefix(provider, "xiaomi-token-plan-") && !slices.Contains(catalog.Seeds, defaults.id) {
+			// xiaomiModelManagerOptions references xiaomi's bundled rows,
+			// tariffs included; only the region's own seeds take precedence.
+			reference = neoPiBundledRow("xiaomi", defaults.id)
+		}
+		spec, ok := mapEntry(entry, defaults, reference)
+		if !ok {
+			continue
+		}
+		switch provider {
+		case "nanogpt":
+			if at := neoPiNanoGptThinkingSuffix(spec.id); at >= 0 {
+				// Thinking variants are dropped; their base id is marked
+				// reasoning-capable.
+				thinkingBases[spec.id[:at]] = true
+				continue
+			}
+			if !neoPiIsLikelyNanoGptText(spec.id) {
+				continue
+			}
+		case "deepinfra":
+			if _, dup := index[spec.id]; dup {
+				// fetchDeepinfraModels keeps the first row of an id.
+				continue
+			}
+		}
+		// The values the mapper took from the bundled row: those a mapping
+		// of the listing alone does not produce.
+		if reference != nil {
+			if alone, ok := mapEntry(entry, defaults, nil); ok {
+				spec.inherited = listingProvenance{
+					contextWindow: spec.contextWindow != alone.contextWindow, maxTokens: spec.maxTokens != alone.maxTokens,
+					input: spec.cost.Input != alone.cost.Input, output: spec.cost.Output != alone.cost.Output,
+					cacheRead: spec.cost.CacheRead != alone.cost.CacheRead, cacheWrite: spec.cost.CacheWrite != alone.cost.CacheWrite,
+				}
+			}
 		}
 		if at, dup := index[spec.id]; dup {
 			specs[at] = spec
@@ -886,10 +906,8 @@ func neoPiMergeListing(provider, baseURL string, specs []neoPiSpec, authoritativ
 			}
 			continue
 		}
-		row.provenance = &listingProvenance{}
-		if specs[i].costInherited {
-			row.provenance.inheritCost()
-		}
+		inherited := specs[i].inherited
+		row.provenance = &inherited
 		built = append(built, row)
 		builtSpecs[row.ID] = &specs[i]
 	}
