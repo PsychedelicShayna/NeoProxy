@@ -170,9 +170,10 @@ func (t *Turn) Run(ctx context.Context, emit func([]byte) error) error {
 	params := t.Request.Body
 	body := params
 	var previousID string
+	var epoch uint64
 	var output *chainOutput
 	if t.Chain != nil {
-		params, body, previousID = t.Chain.open(params)
+		params, body, previousID, epoch = t.Chain.open(params)
 		output = &chainOutput{}
 	}
 	finalize := func(b []byte) []byte {
@@ -189,7 +190,7 @@ func (t *Turn) Run(ctx context.Context, emit func([]byte) error) error {
 		live, err := t.attempt(ctx, body, emit, output)
 		if err == nil {
 			if t.Chain != nil {
-				t.Chain.complete(params, output, previousID != "", t.SupportsImageDetailOriginal)
+				t.Chain.complete(params, output, previousID != "", t.SupportsImageDetailOriginal, epoch)
 			}
 			return nil
 		}
@@ -197,7 +198,7 @@ func (t *Turn) Run(ctx context.Context, emit func([]byte) error) error {
 			// The server rejected the chain baseline: retry once with the full
 			// transcript. Structurally cannot loop, the retry carries no
 			// previous_response_id.
-			if replay, ok := t.Chain.rejected(err, params); ok {
+			if replay, ok := t.Chain.rejected(err, params, epoch); ok {
 				previousID = ""
 				params = replay
 				body = finalize(params)
@@ -212,13 +213,13 @@ func (t *Turn) Run(ctx context.Context, emit func([]byte) error) error {
 				errors.As(err, &inBand) && inBand.retryable || isTransportFailure(err))
 		if !retryable {
 			if t.Chain != nil {
-				t.Chain.fail()
+				t.Chain.fail(epoch)
 			}
 			return err
 		}
 		if errWait := t.Wait(ctx, transientStreamRetryDelay); errWait != nil {
 			if t.Chain != nil {
-				t.Chain.fail()
+				t.Chain.fail(epoch)
 			}
 			return errWait
 		}

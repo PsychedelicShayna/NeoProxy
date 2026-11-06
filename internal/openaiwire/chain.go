@@ -89,7 +89,9 @@ func (r *ResponsesRecord) Close() {
 
 // ResetAccount is resetOpenAIResponsesAccountScopedState: a stored response
 // belongs to the account that created it, so every append baseline goes; the
-// chaining circuit breaker is endpoint-scoped and stays.
+// chaining circuit breaker is endpoint-scoped and stays. Each chain moves to
+// a new epoch, so a turn the previous account started cannot publish its
+// response as the new account's baseline when it finishes.
 func (r *ResponsesRecord) ResetAccount() {
 	r.mu.Lock()
 	chains := make([]*Chain, 0, len(r.chains))
@@ -100,12 +102,15 @@ func (r *ResponsesRecord) ResetAccount() {
 	for _, chain := range chains {
 		chain.mu.Lock()
 		chain.resetLocked()
+		chain.epoch++
 		chain.mu.Unlock()
 	}
 }
 
 // Chain is OpenAIResponsesChainState: the last successful turn's wire params
-// and replay-sanitized output, and the stale-baseline circuit breaker.
+// and replay-sanitized output, and the stale-baseline circuit breaker. epoch
+// counts account resets; a turn's later updates apply only within the epoch
+// it opened in.
 type Chain struct {
 	mu                sync.Mutex
 	canAppend         bool
@@ -114,6 +119,7 @@ type Chain struct {
 	lastResponseItems []json.RawMessage
 	staleFailures     int
 	disabled          bool
+	epoch             uint64
 }
 
 // resetLocked is resetOpenAIResponsesChainState: the server-side append
@@ -129,13 +135,13 @@ func (c *Chain) resetLocked() {
 // in service stores the response (platform chaining resolves stored
 // responses only) and sends previous_response_id plus the delta input when
 // the baseline strictly prefixes the request. It returns the full params as
-// the turn will record them, the body to send, and the previous response id
-// the body carries.
-func (c *Chain) open(full []byte) (params, body []byte, previousID string) {
+// the turn will record them, the body to send, the previous response id the
+// body carries, and the epoch the turn opened in.
+func (c *Chain) open(full []byte) (params, body []byte, previousID string, epoch uint64) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.disabled {
-		return full, full, ""
+		return full, full, "", c.epoch
 	}
 	request := parseObject(full)
 	request.set("store", jsjson.Marshal(true))
@@ -144,19 +150,19 @@ func (c *Chain) open(full []byte) (params, body []byte, previousID string) {
 		if delta := codexwire.DeltaInput(c.lastParams, c.lastResponseItems, params); len(delta) > 0 && c.lastResponseID != "" {
 			request.set("previous_response_id", jsjson.Marshal(c.lastResponseID))
 			request.set("input", jsjson.Marshal(delta))
-			return params, request.bytes(), c.lastResponseID
+			return params, request.bytes(), c.lastResponseID, c.epoch
 		}
 		// History mutated or options changed: break the chain, replay in full.
 		c.resetLocked()
 	}
-	return params, params, ""
+	return params, params, "", c.epoch
 }
 
 // rejected handles an error opening a chained request. It reports whether the
 // server rejected the baseline; then the chain is reset (disabled outright on
 // Zero Data Retention, otherwise counted toward the breaker) and replay holds
 // the full params to retry with: still stored unless the org keeps nothing.
-func (c *Chain) rejected(err error, params []byte) (replay []byte, ok bool) {
+func (c *Chain) rejected(err error, params []byte, epoch uint64) (replay []byte, ok bool) {
 	var httpErr *HTTPError
 	if !errors.As(err, &httpErr) {
 		return nil, false
@@ -170,14 +176,16 @@ func (c *Chain) rejected(err error, params []byte) (replay []byte, ok bool) {
 		return nil, false
 	}
 	c.mu.Lock()
-	c.resetLocked()
-	if zdr {
-		c.disabled = true
-		c.staleFailures = chainStaleFailureLimit
-	} else {
-		c.staleFailures++
-		if c.staleFailures >= chainStaleFailureLimit {
+	if c.epoch == epoch {
+		c.resetLocked()
+		if zdr {
 			c.disabled = true
+			c.staleFailures = chainStaleFailureLimit
+		} else {
+			c.staleFailures++
+			if c.staleFailures >= chainStaleFailureLimit {
+				c.disabled = true
+			}
 		}
 	}
 	c.mu.Unlock()
@@ -188,11 +196,15 @@ func (c *Chain) rejected(err error, params []byte) (replay []byte, ok bool) {
 
 // complete records a successful turn: its full params always, and its
 // response as the append baseline only when every native output item survives
-// replay sanitization. Only a successful chained turn clears the breaker.
-func (c *Chain) complete(params []byte, output *chainOutput, chained, supportsImageDetailOriginal bool) {
+// replay sanitization. Only a successful chained turn clears the breaker. A
+// turn from an earlier epoch (another account) records nothing.
+func (c *Chain) complete(params []byte, output *chainOutput, chained, supportsImageDetailOriginal bool, epoch uint64) {
 	replayable := codexwire.SanitizeAssistantReplay(output.items, supportsImageDetailOriginal)
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.epoch != epoch {
+		return
+	}
 	c.lastParams = params
 	if replayable != nil && output.responseID != "" && len(replayable) == len(output.items) {
 		c.lastResponseID = output.responseID
@@ -208,10 +220,12 @@ func (c *Chain) complete(params []byte, output *chainOutput, chained, supportsIm
 	c.lastResponseItems = nil
 }
 
-// fail forgets the baseline after a turn that did not complete.
-func (c *Chain) fail() {
+// fail forgets the baseline after a turn that did not complete in its epoch.
+func (c *Chain) fail(epoch uint64) {
 	c.mu.Lock()
-	c.resetLocked()
+	if c.epoch == epoch {
+		c.resetLocked()
+	}
 	c.mu.Unlock()
 }
 

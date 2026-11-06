@@ -81,8 +81,10 @@ func restoreResponsesSourceFields(source, body []byte) []byte {
 // restoreNeoPiSourceIntent removes translator-only defaults while retaining
 // fields and native user history explicitly supplied by a Responses client.
 // A chat client reaches NeoPi's gateway as its own parse of the chat body, so
-// the Codex translation's chat defaults are undone too.
-func restoreNeoPiSourceIntent(from sdktranslator.Format, source []byte, conversation *openaiwire.Context, options *openaiwire.Options) {
+// the Codex translation's chat defaults are undone too. resolvedModel is the
+// model the request runs as after alias resolution; a thinking suffix there
+// (an alias such as muse-smart -> muse-spark-1.3(high)) is explicit intent.
+func restoreNeoPiSourceIntent(from sdktranslator.Format, source []byte, resolvedModel string, conversation *openaiwire.Context, options *openaiwire.Options) {
 	if from == sdktranslator.FormatOpenAIResponse {
 		options.Include = nil
 		for _, value := range gjson.GetBytes(source, "include").Array() {
@@ -103,7 +105,7 @@ func restoreNeoPiSourceIntent(from sdktranslator.Format, source []byte, conversa
 		options.Include = kept
 	}
 	if from == sdktranslator.FormatOpenAI {
-		restoreChatSourceIntent(source, conversation, options)
+		restoreChatSourceIntent(source, resolvedModel, conversation, options)
 	}
 	conversation.Input = openaiwire.NormalizeConstructedUserMessages(conversation.Input)
 }
@@ -113,7 +115,7 @@ func restoreNeoPiSourceIntent(from sdktranslator.Format, source []byte, conversa
 // system messages become the context's system prompt rather than developer
 // input items, no reasoning effort is requested unless the client named one,
 // and a function tool is strict only by the client's own word.
-func restoreChatSourceIntent(source []byte, conversation *openaiwire.Context, options *openaiwire.Options) {
+func restoreChatSourceIntent(source []byte, resolvedModel string, conversation *openaiwire.Context, options *openaiwire.Options) {
 	root := gjson.ParseBytes(source)
 	if parsed, err := cursorwire.ParseOpenAIChat(source, func(string) string { return "" }); err == nil {
 		// The translation emits one developer message item per system or
@@ -148,7 +150,8 @@ func restoreChatSourceIntent(source []byte, conversation *openaiwire.Context, op
 			conversation.SystemPrompts = parsed.Context.SystemPrompt
 		}
 	}
-	if !root.Get("reasoning_effort").Exists() && !thinking.ParseSuffix(root.Get("model").String()).HasSuffix {
+	explicit := root.Get("reasoning_effort").Exists() || thinking.ParseSuffix(root.Get("model").String()).HasSuffix || thinking.ParseSuffix(resolvedModel).HasSuffix
+	if !explicit {
 		options.Effort, options.DisableReasoning = "", false
 	}
 	// The translation drops the sampling controls Codex rejects; NeoPi's chat

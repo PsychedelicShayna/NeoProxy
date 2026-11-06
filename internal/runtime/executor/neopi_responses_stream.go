@@ -144,7 +144,7 @@ func (e *NeoPiResponsesExecutor) shapeNeoPi(ctx context.Context, auth *cliproxya
 	ctx = helps.WithPayloadFinalizer(ctx, helps.NewPayloadFinalizer(e.cfg, e.Identifier(), baseModel, to.String(), "", originalTranslated, req, opts))
 	_, token := e.neoPiResponsesCreds(auth)
 	conversation, options := openaiwire.FromResponses(body, model)
-	restoreNeoPiSourceIntent(from, originalPayload, &conversation, &options)
+	restoreNeoPiSourceIntent(from, originalPayload, req.Model, &conversation, &options)
 	conversation.ReconstructAssistantHistory = true
 	conversation.NativeUserHistory = from == sdktranslator.FormatOpenAIResponse
 	options.SessionID = neoPiResponsesSessionID(e.Identifier(), req, opts)

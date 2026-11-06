@@ -135,13 +135,14 @@ type Lease struct {
 }
 
 // UpdateAccount resets the account-scoped records when an in-request retry
-// switches the session to a sibling credential.
+// switches the session to a sibling credential. The reset happens with the
+// store locked, so no request can claim the session for the new account and
+// see the old account's state before it is gone.
 func (l *Lease) UpdateAccount(account string) {
 	l.store.mu.Lock()
-	changed := l.session.account != account
-	l.session.account = account
-	l.store.mu.Unlock()
-	if changed {
+	defer l.store.mu.Unlock()
+	if l.session.account != account {
+		l.session.account = account
 		l.States.each(Record.ResetAccount)
 	}
 }
@@ -171,13 +172,15 @@ func (s *Store) Acquire(request Request) *Lease {
 	s.mu.Lock()
 	claimed, reset := s.claimLocked(keys, request.Account)
 	var evicted []*session
-	if !reset {
+	if reset {
+		// Under the store lock: a concurrent claim for the same account must
+		// find the state already reset, not skip the reset because the
+		// account field already matches.
+		claimed.states.each(Record.ResetAccount)
+	} else {
 		evicted = s.evictLocked()
 	}
 	s.mu.Unlock()
-	if reset {
-		claimed.states.each(Record.ResetAccount)
-	}
 	closeAll(evicted)
 	return &Lease{States: claimed.states, store: s, session: claimed}
 }
