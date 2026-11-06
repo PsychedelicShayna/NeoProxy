@@ -96,15 +96,19 @@ func (e NeoPiResponsesExecutor) ForAPIKey() cliproxyauth.ProviderExecutor {
 func (e *NeoPiResponsesExecutor) SupportsApplyPatch() bool { return e != nil }
 
 // neoPiResponsesProviderOf resolves the NeoPi provider an auth is served as:
-// a Meta sign-in is Muse Code, a Meta key is the Model API, and a key at a
-// Sakana or Abliteration address is that gateway. The empty string is a
-// provider this executor has no catalog for.
+// a Meta sign-in is Muse Code, a Meta key is the Model API, an OpenAI key is
+// the first-party OpenAI provider, and a key at a Sakana or Abliteration
+// address is that gateway. The empty string is a provider this executor has
+// no catalog for.
 func neoPiResponsesProviderOf(identifier string, auth *cliproxyauth.Auth) string {
 	if identifier == "meta" || auth != nil && strings.EqualFold(strings.TrimSpace(auth.Provider), "meta") {
 		if auth != nil && (auth.AuthKind() == cliproxyauth.AuthKindOAuth || extractDCAToken(auth) != "") && !cliproxyauth.IsConfigAPIKeyAuth(auth) {
 			return registry.ResponsesMuseCode
 		}
 		return registry.ResponsesMeta
+	}
+	if identifier == registry.ResponsesOpenAI || auth != nil && strings.EqualFold(strings.TrimSpace(auth.Provider), registry.ResponsesOpenAI) {
+		return registry.ResponsesOpenAI
 	}
 	if auth != nil {
 		if provider := registry.ResponsesProviderForBaseURL(auth.Attributes["base_url"]); provider != "" {

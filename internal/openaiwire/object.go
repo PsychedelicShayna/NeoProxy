@@ -12,6 +12,17 @@ import (
 // value is declared but undefined: it holds its place and is not serialized.
 type object []jsjson.Field
 
+// parseObject reads a JSON object as JSON.parse would, its values in
+// JSON.stringify form.
+func parseObject(raw []byte) object {
+	var out object
+	gjson.ParseBytes(raw).ForEach(func(key, value gjson.Result) bool {
+		out.set(key.String(), jsjson.Normalize([]byte(value.Raw)))
+		return true
+	})
+	return out
+}
+
 func (o object) index(name string) int {
 	for i := range o {
 		if o[i].Name == name {

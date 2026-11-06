@@ -1,10 +1,13 @@
 package executor
 
 import (
+	"encoding/json"
 	"math"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/cursorwire"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/openaiwire"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 	"github.com/tidwall/gjson"
@@ -77,6 +80,8 @@ func restoreResponsesSourceFields(source, body []byte) []byte {
 
 // restoreNeoPiSourceIntent removes translator-only defaults while retaining
 // fields and native user history explicitly supplied by a Responses client.
+// A chat client reaches NeoPi's gateway as its own parse of the chat body, so
+// the Codex translation's chat defaults are undone too.
 func restoreNeoPiSourceIntent(from sdktranslator.Format, source []byte, conversation *openaiwire.Context, options *openaiwire.Options) {
 	if from == sdktranslator.FormatOpenAIResponse {
 		options.Include = nil
@@ -97,5 +102,88 @@ func restoreNeoPiSourceIntent(from sdktranslator.Format, source []byte, conversa
 		}
 		options.Include = kept
 	}
+	if from == sdktranslator.FormatOpenAI {
+		restoreChatSourceIntent(source, conversation, options)
+	}
 	conversation.Input = openaiwire.NormalizeConstructedUserMessages(conversation.Input)
+}
+
+// restoreChatSourceIntent undoes the chat-to-Codex translation's defaults
+// that NeoPi's chat parse (openai-chat-server.ts parseRequest) never sees:
+// system messages become the context's system prompt rather than developer
+// input items, no reasoning effort is requested unless the client named one,
+// and a function tool is strict only by the client's own word.
+func restoreChatSourceIntent(source []byte, conversation *openaiwire.Context, options *openaiwire.Options) {
+	root := gjson.ParseBytes(source)
+	if parsed, err := cursorwire.ParseOpenAIChat(source, func(string) string { return "" }); err == nil {
+		// The translation emits one developer message item per system or
+		// developer chat message, in order, and nothing else with that role.
+		var roles []string
+		for _, message := range root.Get("messages").Array() {
+			if role := message.Get("role").String(); role == "system" || role == "developer" {
+				roles = append(roles, role)
+			}
+		}
+		var developerItems []int
+		for index, item := range conversation.Input {
+			parsedItem := gjson.ParseBytes(item)
+			if parsedItem.Get("type").String() == "message" && parsedItem.Get("role").String() == "developer" {
+				developerItems = append(developerItems, index)
+			}
+		}
+		if len(roles) == len(developerItems) {
+			drop := map[int]bool{}
+			for i, role := range roles {
+				if role == "system" {
+					drop[developerItems[i]] = true
+				}
+			}
+			kept := conversation.Input[:0:0]
+			for index, item := range conversation.Input {
+				if !drop[index] {
+					kept = append(kept, item)
+				}
+			}
+			conversation.Input = kept
+			conversation.SystemPrompts = parsed.Context.SystemPrompt
+		}
+	}
+	if !root.Get("reasoning_effort").Exists() && !thinking.ParseSuffix(root.Get("model").String()).HasSuffix {
+		options.Effort, options.DisableReasoning = "", false
+	}
+	// The translation drops the sampling controls Codex rejects; NeoPi's chat
+	// parse keeps them, preferring max_completion_tokens over max_tokens.
+	number := func(paths ...string) *float64 {
+		for _, path := range paths {
+			if value := root.Get(path); value.Type == gjson.Number {
+				n := value.Float()
+				return &n
+			}
+		}
+		return nil
+	}
+	if value := number("temperature"); value != nil {
+		options.Temperature = value
+	}
+	if value := number("top_p"); value != nil {
+		options.TopP = value
+	}
+	if value := number("max_completion_tokens", "max_tokens"); value != nil {
+		options.MaxTokens = value
+	}
+	declared := map[string]bool{}
+	for _, tool := range root.Get("tools").Array() {
+		if tool.Get("function.strict").Exists() {
+			declared[tool.Get("function.name").String()] = true
+		}
+	}
+	for i, tool := range conversation.Tools {
+		parsedTool := gjson.ParseBytes(tool)
+		if parsedTool.Get("type").String() != "function" || declared[parsedTool.Get("name").String()] || !parsedTool.Get("strict").Exists() {
+			continue
+		}
+		if stripped, err := sjson.DeleteBytes(tool, "strict"); err == nil {
+			conversation.Tools[i] = json.RawMessage(stripped)
+		}
+	}
 }

@@ -32,6 +32,14 @@ type Block struct {
 	ThinkingSignature string
 	ID, Name          string
 	Arguments         *JSONObject
+	// TextSignature, ItemID, ThoughtSignature and CustomWireName are what
+	// the Responses route keeps of a native output item: a message's
+	// encodeTextSignatureV1, a reasoning item's id, a tool call's item id and
+	// a custom tool's wire name.
+	TextSignature    string
+	ItemID           string
+	ThoughtSignature string
+	CustomWireName   string
 }
 
 // Message is a user, developer, assistant or toolResult message.
@@ -50,10 +58,12 @@ type Message struct {
 	IsError              bool
 }
 
-// Tool is a client function tool; Parameters is its JSON schema.
+// Tool is a client function tool; Parameters is its JSON schema. Strict is
+// set only when a Responses client named it.
 type Tool struct {
 	Name, Description string
 	Parameters        any
+	Strict            *bool
 }
 
 // Request is ParsedRequest: the context plus the options the Cursor stream
@@ -411,12 +421,24 @@ func blocksJSON(blocks []Block) any {
 			if block.ThinkingSignature != "" {
 				item.Set("thinkingSignature", block.ThinkingSignature)
 			}
+			if block.ItemID != "" {
+				item.Set("itemId", block.ItemID)
+			}
 		case "text":
 			item.Set("text", block.Text)
+			if block.TextSignature != "" {
+				item.Set("textSignature", block.TextSignature)
+			}
 		case "toolCall":
 			item.Set("id", block.ID)
 			item.Set("name", block.Name)
 			item.Set("arguments", argumentsValue(block.Arguments))
+			if block.CustomWireName != "" {
+				item.Set("customWireName", block.CustomWireName)
+			}
+			if block.ThoughtSignature != "" {
+				item.Set("thoughtSignature", block.ThoughtSignature)
+			}
 		}
 		items = append(items, item)
 	}
@@ -441,18 +463,24 @@ func DeriveSessionID(modelID string, ctx *Context) string {
 		parts = append(parts, ToolsJSON(ctx.Tools))
 	}
 	if len(ctx.Messages) > 0 {
-		first := ctx.Messages[0]
-		object := &JSONObject{}
-		object.Set("role", first.Role)
-		switch first.Role {
-		case "assistant":
-			object.Set("content", blocksJSON(first.Blocks))
-		default:
-			object.Set("content", contentJSON(first))
-		}
-		parts = append(parts, StringifyJSON(object))
+		parts = append(parts, MessageJSON(ctx.Messages[0]))
 	}
 	return DeterministicUUID(strings.Join(parts, "\x00"))
+}
+
+// MessageJSON is JSON.stringify({ role, content }) of one message: the part of
+// a message that is on the wire, without the timestamp and provider metadata
+// the gateway re-stamps on every parse.
+func MessageJSON(msg Message) string {
+	object := &JSONObject{}
+	object.Set("role", msg.Role)
+	switch msg.Role {
+	case "assistant":
+		object.Set("content", blocksJSON(msg.Blocks))
+	default:
+		object.Set("content", contentJSON(msg))
+	}
+	return StringifyJSON(object)
 }
 
 // ToolsJSON is JSON.stringify(context.tools).
@@ -463,6 +491,9 @@ func ToolsJSON(tools []Tool) string {
 		item.Set("name", tool.Name)
 		item.Set("description", tool.Description)
 		item.Set("parameters", tool.Parameters)
+		if tool.Strict != nil {
+			item.Set("strict", *tool.Strict)
+		}
 		items = append(items, item)
 	}
 	return StringifyJSON(items)
