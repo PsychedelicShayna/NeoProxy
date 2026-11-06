@@ -537,6 +537,15 @@ func neoPiIsGlmReasoningIdentity(provider, id, floor string) bool {
 	return identity.Family == "" || identity.Family == "air" || identity.Family == "turbo"
 }
 
+// The sentinels a provenance probe's reference carries: values no listing,
+// bundle or mapper constant produces.
+const (
+	neoPiProbeContextWindow = 987_654_301
+	neoPiProbeMaxTokens     = 987_654_307
+)
+
+var neoPiProbeCost = NeoPiCost{Input: 987_654.11, Output: 987_654.13, CacheRead: 987_654.17, CacheWrite: 987_654.19}
+
 // neoPiListingSpecs maps the listing's entries with the provider's mapper and
 // filter, deduplicating by id (the last entry wins).
 func neoPiListingSpecs(provider, baseURL string, entries []gjson.Result, modelsDev map[string]*NeoPiModel) (specs []neoPiSpec, authoritative bool) {
@@ -688,14 +697,18 @@ func neoPiListingSpecs(provider, baseURL string, entries []gjson.Result, modelsD
 				continue
 			}
 		}
-		// The values the mapper took from the bundled row: those a mapping
-		// of the listing alone does not produce.
+		// The values the mapper took from the bundled row: mapped again over
+		// the same reference carrying sentinel limits and prices, a value
+		// that comes out as its sentinel came from the reference; one the
+		// listing (or the mapper itself) supplied does not.
 		if reference != nil {
-			if alone, ok := mapEntry(entry, defaults, nil); ok {
+			probe := reference.Clone()
+			probe.ContextWindow, probe.MaxTokens, probe.cost = neoPiProbeContextWindow, neoPiProbeMaxTokens, neoPiProbeCost
+			if probed, ok := mapEntry(entry, defaults, probe); ok {
 				spec.inherited = listingProvenance{
-					contextWindow: spec.contextWindow != alone.contextWindow, maxTokens: spec.maxTokens != alone.maxTokens,
-					input: spec.cost.Input != alone.cost.Input, output: spec.cost.Output != alone.cost.Output,
-					cacheRead: spec.cost.CacheRead != alone.cost.CacheRead, cacheWrite: spec.cost.CacheWrite != alone.cost.CacheWrite,
+					contextWindow: probed.contextWindow == neoPiProbeContextWindow, maxTokens: probed.maxTokens == neoPiProbeMaxTokens,
+					input: probed.cost.Input == neoPiProbeCost.Input, output: probed.cost.Output == neoPiProbeCost.Output,
+					cacheRead: probed.cost.CacheRead == neoPiProbeCost.CacheRead, cacheWrite: probed.cost.CacheWrite == neoPiProbeCost.CacheWrite,
 				}
 			}
 		}

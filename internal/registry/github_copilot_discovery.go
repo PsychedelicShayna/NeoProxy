@@ -165,6 +165,11 @@ func githubCopilotMap(entry gjson.Result, requestBaseURL string, bundled map[str
 	if hasDefaultContextMax && defaultContextMax > 0 && contextWindow > 0 && maxTokens > 0 {
 		defaultTierWindow = min(contextWindow, int(defaultContextMax)+maxTokens)
 	}
+	if defaultTierWindow != contextWindow {
+		// The listing's default tier capped the window: the cap is the
+		// listing's, whatever ceiling it applied to.
+		inherited.contextWindow = false
+	}
 
 	if reference != nil {
 		base = neoPiSpec{id: defaults.id, reasoning: reference.Reasoning, thinking: reference.Thinking.Clone(),
