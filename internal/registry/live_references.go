@@ -52,10 +52,11 @@ func liveProviderReference(provider, id string) *NeoPiModel {
 }
 
 // EnrichWithLiveReference fills what a model's own source left unknown from
-// the live reference for its id: the context window, the output limit and,
-// on its NeoPi row, the token tariff. Values the provider or the bundled
-// catalog already supplied are kept. info is modified in place; the caller
-// owns it.
+// the live references: the context window and output limit from the
+// reference for its id, and on its NeoPi row the token tariff from its own
+// provider's reference only (another provider's price for the same id is not
+// this provider's). Values the provider or the bundled catalog already
+// supplied are kept. info is modified in place; the caller owns it.
 func EnrichWithLiveReference(info *ModelInfo) {
 	if info == nil {
 		return
@@ -84,20 +85,37 @@ func EnrichWithLiveReference(info *ModelInfo) {
 		row.MaxTokens = reference.MaxTokens
 	}
 	if _, priced := row.TokenCost(); !priced {
-		if cost, ok := reference.TokenCost(); ok {
+		if cost, ok := liveProviderReference(row.Provider, info.ID).TokenCost(); ok {
 			row.SetTokenCost(cost)
 		}
 	}
 	info.NeoPi = row
 }
 
-// RefreshBundledFromLiveReference updates a row that came only from the
-// bundled catalog (no provider listing vouched for it) with its own
-// provider's live models.dev values: limits and tariff change upstream, and
-// a fresher list price beats a frozen bundle. Only the same provider's row is
-// used, never another provider's price for the same id; fields the live row
-// leaves unknown keep their bundled values. info is modified in place.
-func RefreshBundledFromLiveReference(info *ModelInfo) {
+// listingProvenance records which values of a listing-produced row the
+// listing itself left to the bundled catalog: those yield to the live
+// reference, the listing's own values do not.
+type listingProvenance struct {
+	contextWindow, maxTokens             bool
+	input, output, cacheRead, cacheWrite bool
+}
+
+// inheritCost marks every tariff leg as the bundled catalog's.
+func (p *listingProvenance) inheritCost() {
+	p.input, p.output, p.cacheRead, p.cacheWrite = true, true, true, true
+}
+
+// bundledProvenance is a row nothing but the bundled catalog vouches for.
+var bundledProvenance = listingProvenance{contextWindow: true, maxTokens: true, input: true, output: true, cacheRead: true, cacheWrite: true}
+
+// RefreshFromLiveReference updates a row with its own provider's live
+// models.dev values wherever the bundled catalog, not a provider listing,
+// supplied them (the whole row when no listing produced it): the listing
+// beats the live reference, which beats the frozen bundle. Only the same
+// provider's row is used, never another provider's price for the same id;
+// fields the live row leaves unknown keep their values. info is modified in
+// place.
+func RefreshFromLiveReference(info *ModelInfo) {
 	if info == nil || info.NeoPi == nil {
 		return
 	}
@@ -105,25 +123,61 @@ func RefreshBundledFromLiveReference(info *ModelInfo) {
 	if reference == nil {
 		return
 	}
+	from := bundledProvenance
+	if info.NeoPi.provenance != nil {
+		from = *info.NeoPi.provenance
+	}
 	row := info.NeoPi.Clone()
-	if reference.ContextWindow > 0 {
+	if from.contextWindow && reference.ContextWindow > 0 {
 		row.ContextWindow = reference.ContextWindow
 		info.ContextLength, info.MaxContextLength = reference.ContextWindow, reference.ContextWindow
 	}
-	if reference.MaxTokens > 0 {
+	if from.maxTokens && reference.MaxTokens > 0 {
 		row.MaxTokens = reference.MaxTokens
 		info.MaxCompletionTokens = reference.MaxTokens
 	}
-	if cost, ok := reference.TokenCost(); ok {
+	if live, ok := reference.TokenCost(); ok {
+		cost := row.cost
+		for _, leg := range []struct {
+			inherited bool
+			to        *float64
+			from      float64
+		}{{from.input, &cost.Input, live.Input}, {from.output, &cost.Output, live.Output},
+			{from.cacheRead, &cost.CacheRead, live.CacheRead}, {from.cacheWrite, &cost.CacheWrite, live.CacheWrite}} {
+			if leg.inherited {
+				*leg.to = leg.from
+			}
+		}
 		row.SetTokenCost(cost)
 	}
 	info.NeoPi = row
 }
 
-// LiveTariff is the tariff of the live reference for id, for a model no
+// RefreshLimitsFromLiveReference updates the context window and output limit
+// of a row whose source states no limits of its own (a bundled row a
+// provider's listing only names) with provider's own live models.dev values;
+// limits the live row leaves unknown keep their values. info is modified in
+// place.
+func RefreshLimitsFromLiveReference(info *ModelInfo, provider string) {
+	if info == nil {
+		return
+	}
+	reference := liveProviderReference(provider, info.ID)
+	if reference == nil {
+		return
+	}
+	if reference.ContextWindow > 0 {
+		info.ContextLength, info.MaxContextLength = reference.ContextWindow, reference.ContextWindow
+	}
+	if reference.MaxTokens > 0 {
+		info.MaxCompletionTokens = reference.MaxTokens
+	}
+}
+
+// LiveTariff is provider's own live reference tariff for id, for a model no
 // registered row prices.
-func LiveTariff(id string) (UsageTariff, bool) {
-	cost, ok := LiveReference(id).TokenCost()
+func LiveTariff(provider, id string) (UsageTariff, bool) {
+	cost, ok := liveProviderReference(provider, id).TokenCost()
 	if !ok {
 		return UsageTariff{}, false
 	}

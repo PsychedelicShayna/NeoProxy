@@ -1736,6 +1736,21 @@ func (r *ModelRegistry) GetModelInfo(modelID, provider string) *ModelInfo {
 	return nil
 }
 
+// GetProviderModelInfo returns provider's own registration of modelID, or
+// nil when that provider registered no such model: never another provider's.
+func (r *ModelRegistry) GetProviderModelInfo(modelID, provider string) *ModelInfo {
+	r.mutex.RLock()
+	defer r.mutex.RUnlock()
+	reg, ok := r.models[modelID]
+	if !ok || reg == nil || provider == "" || reg.Providers[provider] <= 0 {
+		return nil
+	}
+	if info := reg.InfoByProvider[provider]; info != nil {
+		return cloneModelInfo(info)
+	}
+	return nil
+}
+
 // convertModelToMap converts ModelInfo to the appropriate format for different handler types
 func (r *ModelRegistry) convertModelToMap(model *ModelInfo, handlerType string) map[string]any {
 	if model == nil {

@@ -94,9 +94,15 @@ type Detail struct {
 	CachedTokens        int64
 	CacheReadTokens     int64
 	CacheCreationTokens int64
-	TotalTokens         int64
-	TokenBreakdown      TokenBreakdown
-	ResponseServiceTier string
+	// CacheCreationTTL marks a reported cache-write TTL breakdown (Anthropic's
+	// usage.cache_creation): CacheCreation5mTokens and CacheCreation1hTokens
+	// of the CacheCreationTokens, which bill at different rates.
+	CacheCreationTTL      bool
+	CacheCreation5mTokens int64
+	CacheCreation1hTokens int64
+	TotalTokens           int64
+	TokenBreakdown        TokenBreakdown
+	ResponseServiceTier   string
 }
 
 type requestedModelAliasContextKey struct{}

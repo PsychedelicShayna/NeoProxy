@@ -44,6 +44,14 @@ type NeoPiModel struct {
 	// nothing from it; NeoPi's variant collapse keeps a thinking pair apart
 	// when both members are priced differently.
 	cost NeoPiCost
+	// longContext and schedule complete the row's ModelCost: the tier past a
+	// prompt size and the dated rate cards (read-only once built).
+	longContext *LongContextTariff
+	schedule    *TariffSchedule
+	// provenance marks a row a provider listing produced and which of its
+	// values the listing left to the bundled catalog; nil for a row only the
+	// bundled catalog vouches for.
+	provenance *listingProvenance
 	// DevinCompat is the compat NeoPi resolves for a devin-agent row.
 	DevinCompat *NeoPiDevinCompat `json:"devinCompat,omitempty"`
 	// GoogleCompat is the compat NeoPi resolves for a google-generative-ai row.

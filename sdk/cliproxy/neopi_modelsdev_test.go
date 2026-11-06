@@ -51,11 +51,10 @@ func TestNeoPiSiliconFlowModelsDevCatalog(t *testing.T) {
 		_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"zai-org/GLM-5.1"},{"id":"BAAI/bge-m3"}]}`))
 	}))
 	defer listing.Close()
-	previous := neoPiModelsDevURL
-	neoPiModelsDevURL = modelsDev.URL
+	previous := setNeoPiModelsDevURL(modelsDev.URL)
 	resetNeoPiModelsDevSessions()
 	defer func() {
-		neoPiModelsDevURL = previous
+		setNeoPiModelsDevURL(previous)
 		resetNeoPiModelsDevSessions()
 	}()
 
@@ -106,11 +105,10 @@ func TestNeoPiModelsDevCatalogSharedRequest(t *testing.T) {
 		_, _ = w.Write([]byte(`{"siliconflow":{"models":{}}}`))
 	}))
 	defer modelsDev.Close()
-	previous := neoPiModelsDevURL
-	neoPiModelsDevURL = modelsDev.URL
+	previous := setNeoPiModelsDevURL(modelsDev.URL)
 	resetNeoPiModelsDevSessions()
 	defer func() {
-		neoPiModelsDevURL = previous
+		setNeoPiModelsDevURL(previous)
 		resetNeoPiModelsDevSessions()
 	}()
 	auth := &coreauth.Auth{ID: "s", Provider: "siliconflow"}
@@ -164,10 +162,9 @@ func TestNeoPiModelsDevCatalogSessionPerTransport(t *testing.T) {
 		_, _ = w.Write([]byte(`{"siliconflow":{"models":{}}}`))
 	}))
 	defer modelsDev.Close()
-	previous := neoPiModelsDevURL
-	neoPiModelsDevURL = modelsDev.URL
+	previous := setNeoPiModelsDevURL(modelsDev.URL)
 	defer func() {
-		neoPiModelsDevURL = previous
+		setNeoPiModelsDevURL(previous)
 		resetNeoPiModelsDevSessions()
 	}()
 	blockingFunc := func(entered, release chan struct{}) http.RoundTripper {

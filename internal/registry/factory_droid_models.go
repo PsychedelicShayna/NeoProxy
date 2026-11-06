@@ -319,17 +319,21 @@ func factoryDroidAvailable(model *FactoryDroidModel, settings FactoryDroidSettin
 	return true
 }
 
-// FactoryDroidSeedModels is factoryDroidSeedModels: the registry narrowed by
-// the availability rule with nothing known about the account yet.
-func FactoryDroidSeedModels(scope FactoryDroidScope) []*NeoPiModel {
+// FactoryDroidKnownModels is the whole registry an account's region can
+// route: NeoPi's factoryDroidSeedModels without its entitlement gates
+// (feature flags, explicit opt-in, org policy, image settings). It is the
+// known catalog a listing is unioned with; an account not entitled to a row
+// learns so through the conductor's per-account model cooldown.
+func FactoryDroidKnownModels(scope FactoryDroidScope) []*NeoPiModel {
 	region := FactoryDroidInferenceRegion(scope.Region, scope.InferenceRegion)
 	out := []*NeoPiModel{}
 	for i := range factoryDroidRegistry() {
 		model := &factoryDroidRegistry()[i]
-		if !factoryDroidAvailable(model, FactoryDroidSettings{Flags: map[string]bool{}}, region) {
+		rotation := FactoryDroidRotation(model.Policy, region)
+		if len(rotation) == 0 {
 			continue
 		}
-		out = append(out, BuildFactoryDroidModel(model, scope, region, FactoryDroidRotation(model.Policy, region)))
+		out = append(out, BuildFactoryDroidModel(model, scope, region, rotation))
 	}
 	return out
 }

@@ -189,6 +189,9 @@ func githubCopilotMap(entry gjson.Result, requestBaseURL string, bundled map[str
 	}
 	if cost, ok := githubCopilotTierCost(defaultTier, hasDefaultTier, base.cost.CacheWrite); ok {
 		base.cost = cost
+	} else {
+		// The bundled reference's price, which the listing did not state.
+		base.costInherited = reference != nil
 	}
 	// createCopilotLongContextVariant: the long tier as a local sibling that
 	// keeps the upstream id on the wire.
@@ -200,7 +203,7 @@ func githubCopilotMap(entry gjson.Result, requestBaseURL string, bundled map[str
 			long.id, long.requestModelID = base.id+githubCopilotLongContextIDSuffix, base.id
 			long.name, long.contextWindow = base.name+githubCopilotLongContextNameSuffix, variantWindow
 			if cost, ok := githubCopilotTierCost(longTier, true, base.cost.CacheWrite); ok {
-				long.cost = cost
+				long.cost, long.costInherited = cost, false
 			}
 			variant = &long
 		}
@@ -295,6 +298,10 @@ func GitHubCopilotListing(requestBaseURL string, body []byte) ([]*ModelInfo, err
 				firstErr = errBuild
 			}
 			continue
+		}
+		row.provenance = &listingProvenance{}
+		if specs[i].costInherited {
+			row.provenance.inheritCost()
 		}
 		built = append(built, row)
 		builtSpecs[row.ID] = &specs[i]

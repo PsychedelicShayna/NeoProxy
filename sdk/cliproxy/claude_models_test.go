@@ -43,6 +43,42 @@ func TestClaudeDiscoveredRosterMergesWithoutInventingCapabilities(t *testing.T) 
 	}
 }
 
+// Anthropic's listing states no limits: a bundled Claude row takes
+// Anthropic's live models.dev limits, and a model only the listing announces
+// takes them once the live catalog knows it.
+func TestClaudeRosterTakesAnthropicLiveLimits(t *testing.T) {
+	var rows []string
+	for _, model := range registry.GetClaudeModels() {
+		rows = append(rows, `"`+model.ID+`":{"tool_call":true,"limit":{"context":777000,"output":77000}}`)
+	}
+	payload := `{"anthropic":{"models":{` + strings.Join(rows, ",") + `,"claude-future-live":{"tool_call":true,"limit":{"context":555000,"output":55000}}}}}`
+	if !registry.SetLiveModelsDevReferences([]byte(payload)) {
+		t.Fatal("fixture payload did not parse")
+	}
+	t.Cleanup(func() { registry.SetLiveModelsDevReferences([]byte(`{}`)) })
+	// NeoPi's live map excludes some retired ids; any bundled row it keeps will do.
+	var known *ModelInfo
+	for _, model := range registry.GetClaudeModels() {
+		if registry.LiveReference(model.ID) != nil {
+			known = model
+			break
+		}
+	}
+	if known == nil {
+		t.Fatal("no bundled Claude row reached the live map")
+	}
+	byID := map[string]*ModelInfo{}
+	for _, model := range claudeModelInfos([]anthropicnpi.DiscoveredModel{{ID: "claude-future-live", Name: "Future"}}) {
+		byID[model.ID] = model
+	}
+	if got := byID[known.ID]; got.ContextLength != 777000 || got.MaxCompletionTokens != 77000 {
+		t.Errorf("bundled row kept frozen limits: %d/%d", got.ContextLength, got.MaxCompletionTokens)
+	}
+	if got := byID["claude-future-live"]; got == nil || got.ContextLength != 555000 || got.MaxCompletionTokens != 55000 {
+		t.Errorf("listed-only row did not take live limits: %#v", got)
+	}
+}
+
 func TestClaudeDiscoveryRetainsLastGoodButNotAnotherCredential(t *testing.T) {
 	a := &coreauth.Auth{ID: "claude-cache-boundary", Provider: "claude", Metadata: map[string]any{"access_token": "sk-ant-oat-cache-one"}}
 	cfg := &config.Config{}

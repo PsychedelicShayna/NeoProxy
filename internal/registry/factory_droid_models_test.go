@@ -107,9 +107,26 @@ func TestFactoryDroidDiscoveryParity(t *testing.T) {
 			compareFactoryDroidSpecs(t, FactoryDroidDiscoveredModels(scope, settings), scenario.Models)
 		})
 	}
+	// The known catalog is the union side: every row NeoPi seeds with nothing
+	// known about the account, unchanged, plus the rows only entitlement
+	// gates kept out.
 	for _, seed := range capture.Seeds {
-		t.Run("seed/"+seed.Scope.Region+"/"+seed.Scope.InferenceRegion, func(t *testing.T) {
-			compareFactoryDroidSpecs(t, FactoryDroidSeedModels(FactoryDroidScope{Region: seed.Scope.Region, InferenceRegion: seed.Scope.InferenceRegion}), seed.Models)
+		t.Run("known/"+seed.Scope.Region+"/"+seed.Scope.InferenceRegion, func(t *testing.T) {
+			known := FactoryDroidKnownModels(FactoryDroidScope{Region: seed.Scope.Region, InferenceRegion: seed.Scope.InferenceRegion})
+			byID := map[string]*NeoPiModel{}
+			for _, row := range known {
+				byID[row.ID] = row
+			}
+			var seeded []*NeoPiModel
+			for _, spec := range seed.Models {
+				if row := byID[spec.ID]; row != nil {
+					seeded = append(seeded, row)
+				}
+			}
+			compareFactoryDroidSpecs(t, seeded, seed.Models)
+			if len(known) <= len(seed.Models) {
+				t.Errorf("known catalog (%d rows) adds nothing to NeoPi's seed (%d rows)", len(known), len(seed.Models))
+			}
 		})
 	}
 }

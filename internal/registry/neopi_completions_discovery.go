@@ -125,8 +125,11 @@ type neoPiSpec struct {
 	// baseURL is the spec's own endpoint when its mapper routes it off the
 	// provider's listing base (ZenMux's Anthropic route); empty is that base.
 	baseURL string
-	// cost is the spec's token tariff (zero for a bare listing row).
-	cost NeoPiCost
+	// cost is the spec's token tariff (zero for a bare listing row);
+	// costInherited marks one a mapper took from the bundled catalog rather
+	// than the listing.
+	cost          NeoPiCost
+	costInherited bool
 	// omitMaxOutputTokens is the spec's omitMaxOutputTokens (ollama-chat).
 	omitMaxOutputTokens bool
 }
@@ -883,6 +886,10 @@ func neoPiMergeListing(provider, baseURL string, specs []neoPiSpec, authoritativ
 			}
 			continue
 		}
+		row.provenance = &listingProvenance{}
+		if specs[i].costInherited {
+			row.provenance.inheritCost()
+		}
 		built = append(built, row)
 		builtSpecs[row.ID] = &specs[i]
 	}
@@ -981,7 +988,24 @@ func neoPiMergedRow(provider, baseURL string, catalog *NeoPiCompletionsCatalog, 
 	}
 	// {...existing, ...dynamic}: the built discovered row's flag wins.
 	merged.omitMaxOutputTokens = dynamic.OmitMaxOutputTokens
-	return neoPiBuildRow(provider, baseURL, &merged)
+	row, err := neoPiBuildRow(provider, baseURL, &merged)
+	if err != nil {
+		return nil, err
+	}
+	// What the merge took from the bundled row rather than the listing.
+	from := listingProvenance{}
+	if dynamic.provenance != nil {
+		from = *dynamic.provenance
+	}
+	from.contextWindow = from.contextWindow || merged.contextWindow != dynamic.ContextWindow
+	from.maxTokens = from.maxTokens || merged.maxTokens != dynamic.MaxTokens
+	took := func(discovered float64) bool { return !(discovered > 0 || costAuthoritative && discovered == 0) }
+	from.input = from.input || took(dynamic.cost.Input)
+	from.output = from.output || took(dynamic.cost.Output)
+	from.cacheRead = from.cacheRead || took(dynamic.cost.CacheRead)
+	from.cacheWrite = from.cacheWrite || took(dynamic.cost.CacheWrite)
+	row.provenance = &from
+	return row, nil
 }
 
 // neoPiPreferDiscoveryCost is preferDiscoveryCost: a discovered price wins
@@ -1074,6 +1098,7 @@ func neoPiCollapseThinkingPairs(provider string, rows []*NeoPiModel) []*NeoPiMod
 			contextWindow: max(base.ContextWindow, row.ContextWindow), maxTokens: max(base.MaxTokens, row.MaxTokens),
 			thinking: surface, compat: maps.Clone(base.CompatConfig), requestModelID: base.RequestModelID, cost: base.cost}
 		if built, err := neoPiBuildRow(provider, base.BaseURL, &collapsed); err == nil {
+			built.provenance = base.provenance
 			rebuilt[base.ID] = built
 			byID[base.ID] = built
 			familyBase[row.ID] = base.ID

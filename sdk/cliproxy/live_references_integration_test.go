@@ -22,14 +22,13 @@ func TestLiveReferenceRefreshUpdatesAnAlreadyRegisteredModel(t *testing.T) {
 		_, _ = w.Write([]byte(`{"groq":{"models":{"grok-live-integration":{"tool_call":true,"limit":{"context":512000,"output":64000},"cost":{"input":2,"output":8}}}}}`))
 	}))
 	defer server.Close()
-	previousURL := neoPiModelsDevURL
-	neoPiModelsDevURL = server.URL
+	previousURL := setNeoPiModelsDevURL(server.URL)
 	resetNeoPiModelsDevSessions()
 	liveReferencesDigest.Lock()
 	liveReferencesDigest.sum = [32]byte{}
 	liveReferencesDigest.Unlock()
 	t.Cleanup(func() {
-		neoPiModelsDevURL = previousURL
+		setNeoPiModelsDevURL(previousURL)
 		resetNeoPiModelsDevSessions()
 	})
 

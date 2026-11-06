@@ -785,7 +785,8 @@ func cursorVariantBlocked(details *cursorwire.AvailableModelsResponse_ModelDetai
 	return false
 }
 
-// cursorRichVariants is normalizeRichCursorVariants.
+// cursorRichVariants is normalizeRichCursorVariants: the variants an admin
+// allowlist does not block and, given usableIDs, the account is entitled to.
 func cursorRichVariants(details *cursorwire.AvailableModelsResponse_ModelDetails, baseID string, usableIDs map[string]bool) []*cursorRichVariant {
 	if len(details.Variants) == 0 {
 		if usableIDs != nil {
@@ -943,6 +944,14 @@ func cursorNormalizeRich(models []*cursorwire.AvailableModelsResponse_ModelDetai
 			continue
 		}
 		variants := cursorRichVariants(details, baseID, usableIDs)
+		if len(variants) == 0 && usableIDs != nil {
+			// The served roster is the union of the announced models and the
+			// usable list: a model the account is entitled to none of stays
+			// offered whole, and an account that cannot serve it learns so
+			// through the conductor's per-account model cooldown. Entitled
+			// models keep NeoPi's entitled routes.
+			variants = cursorRichVariants(details, baseID, nil)
+		}
 		if len(variants) == 0 {
 			continue
 		}

@@ -22,13 +22,13 @@ func TestLiveReferenceRefreshReregistersOnlyOnChange(t *testing.T) {
 		_, _ = w.Write([]byte(body))
 	}))
 	defer server.Close()
-	previousURL, previousHook := neoPiModelsDevURL, reregisterAfterLiveReferences
-	neoPiModelsDevURL = server.URL
+	previousURL := setNeoPiModelsDevURL(server.URL)
 	resetNeoPiModelsDevSessions()
 	reregistered := 0
-	reregisterAfterLiveReferences = func(*Service) { reregistered++ }
+	previousHook := setReregisterAfterLiveReferences(func(*Service) { reregistered++ })
 	t.Cleanup(func() {
-		neoPiModelsDevURL, reregisterAfterLiveReferences = previousURL, previousHook
+		setNeoPiModelsDevURL(previousURL)
+		setReregisterAfterLiveReferences(previousHook)
 		resetNeoPiModelsDevSessions()
 	})
 

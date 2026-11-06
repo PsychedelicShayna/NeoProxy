@@ -672,30 +672,75 @@ func (r *UsageReporter) buildRecordForModel(model string, detail usage.Detail, f
 	return record
 }
 
-// usageCost prices the request's tokens by the tariff of the model that
-// served it: the upstream's own model name when it reported one, else the
-// requested model. A served model with no known price leaves the cost
-// unknown rather than billing it at the requested model's price, and so does
-// incomplete token accounting. The breakdown is derived as the usage sinks
-// derive it, for executors that report only the flat token counts.
+// usageCost prices the request's tokens at its request time by the tariff of
+// the model that served it. The selected account's own row prices it unless
+// the upstream reported a different model: a reported name that is the
+// selected row's id, canonical id or wire id (a long-context sibling sends
+// its base model's id) is the selected model, not a reroute. A rerouted or
+// unregistered model is priced only by its serving provider's own row or live
+// models.dev reference, never another provider's price for the same id; with
+// none, or with incomplete token accounting, the cost stays unknown. The
+// breakdown is derived as the usage sinks derive it, for executors that
+// report only the flat token counts.
 func (r *UsageReporter) usageCost(requested, served string, detail usage.Detail) (float64, string) {
 	breakdown := usage.EnsureTokenBreakdownForProvider(detail, r.provider, r.executorType).TokenBreakdown
 	if !breakdown.Valid() || breakdown.Quality != usage.TokenAccountingQualityComplete || breakdown.TotalTokens <= 0 {
 		return 0, ""
 	}
 	priced := thinking.ParseSuffix(requested).ModelName
-	if served != "" {
-		priced = served
+	row := r.selectedModelInfo(priced)
+	if served != "" && !servesAs(row, priced, served) {
+		priced, row = served, r.selectedModelInfo(served)
 	}
-	tariff, ok := registry.ModelTariff(registry.GetGlobalRegistry().GetModelInfo(priced, r.provider))
+	tariff, ok := registry.ModelTariff(row)
 	if !ok {
-		// A model no registered row prices (one the catalog has not caught up
-		// with) is priced from the live models.dev reference when it has one.
-		if tariff, ok = registry.LiveTariff(priced); !ok {
+		provider := r.provider
+		if row != nil && row.NeoPi != nil && row.NeoPi.Provider != "" {
+			provider = row.NeoPi.Provider
+		}
+		if tariff, ok = registry.LiveTariff(provider, priced); !ok {
 			return 0, ""
 		}
 	}
-	return tariff.Cost(breakdown.Input.UncachedTokens, breakdown.Input.CacheReadTokens, breakdown.Input.CacheWriteTokens, breakdown.Output.TotalTokens), priced
+	tokens := registry.UsageTokens{Uncached: breakdown.Input.UncachedTokens, CacheRead: breakdown.Input.CacheReadTokens,
+		CacheWrite: breakdown.Input.CacheWriteTokens, Output: breakdown.Output.TotalTokens, CacheWriteTTL: detail.CacheCreationTTL,
+		CacheWrite5m: detail.CacheCreation5mTokens, CacheWrite1h: detail.CacheCreation1hTokens}
+	return tariff.Cost(tokens, r.requestedAt), priced
+}
+
+// selectedModelInfo is the row the selected account registered for name (a
+// prefixed route matches by its canonical metadata id), else the request
+// provider's own registration; nil when neither has one.
+func (r *UsageReporter) selectedModelInfo(name string) *registry.ModelInfo {
+	reg := registry.GetGlobalRegistry()
+	if r.authID != "" {
+		var canonical *registry.ModelInfo
+		for _, info := range reg.GetModelsForClient(r.authID) {
+			switch {
+			case info == nil:
+			case info.ID == name:
+				return info
+			case canonical == nil && info.MetadataModelID == name:
+				canonical = info
+			}
+		}
+		if canonical != nil {
+			return canonical
+		}
+	}
+	return reg.GetProviderModelInfo(name, r.provider)
+}
+
+// servesAs reports whether an upstream's reported model name is the selected
+// row itself.
+func servesAs(row *registry.ModelInfo, selected, served string) bool {
+	if served == selected {
+		return true
+	}
+	if row == nil {
+		return false
+	}
+	return served == row.ID || served == row.MetadataModelID || row.NeoPi != nil && row.NeoPi.RequestModelID == served
 }
 
 func failFromErrors(errs ...error) usage.Failure {
@@ -1234,6 +1279,13 @@ func parseClaudeUsageNode(usageNode gjson.Result) usage.Detail {
 		CachedTokens:        cacheReadTokens,
 		CacheReadTokens:     cacheReadTokens,
 		CacheCreationTokens: cacheCreationTokens,
+	}
+	// The TTL breakdown NeoPi keeps as usage.cttl: 1-hour writes bill at twice
+	// the input rate.
+	if ttl := usageNode.Get("cache_creation"); ttl.IsObject() {
+		detail.CacheCreationTTL = true
+		detail.CacheCreation5mTokens = max(0, ttl.Get("ephemeral_5m_input_tokens").Int())
+		detail.CacheCreation1hTokens = max(0, ttl.Get("ephemeral_1h_input_tokens").Int())
 	}
 	if detail.CachedTokens == 0 {
 		detail.CachedTokens = detail.CacheCreationTokens

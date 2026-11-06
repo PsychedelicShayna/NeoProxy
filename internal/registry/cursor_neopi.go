@@ -28,7 +28,31 @@ func CursorNeoPiModel(spec *neopicatalog.Spec) *NeoPiModel {
 	routed := spec.Clone()
 	model.Cursor = &NeoPiCursor{MaxMode: routed.CursorMaxMode, MaxModeRoutes: routed.CursorMaxModeRoutes, ModelParameters: routed.CursorModelParameters,
 		ModelRoutes: routed.CursorModelRoutes, RequiresToolSchemaProjection: spec.RequiresCursorToolSchemaProjection != nil && *spec.RequiresCursorToolSchemaProjection}
+	model.SetTariff(tariffFromSpec(routed.Cost))
 	return model
+}
+
+// tariffFromSpec is a catalog ModelCost as the tariff usage is billed at.
+func tariffFromSpec(cost neopicatalog.Cost) UsageTariff {
+	legs := func(input, output, cacheRead, cacheWrite float64) NeoPiCost {
+		return NeoPiCost{Input: input, Output: output, CacheRead: cacheRead, CacheWrite: cacheWrite}
+	}
+	long := func(tier *neopicatalog.LongContextCost) *LongContextTariff {
+		if tier == nil {
+			return nil
+		}
+		return &LongContextTariff{InputThreshold: int(tier.InputThreshold), InputThresholdInclusive: tier.InputThresholdInclusive,
+			Rates: legs(tier.Input, tier.Output, tier.CacheRead, tier.CacheWrite)}
+	}
+	tariff := UsageTariff{Base: legs(cost.Input, cost.Output, cost.CacheRead, cost.CacheWrite), LongContext: long(cost.LongContext)}
+	if schedule := cost.TimeBased; schedule != nil {
+		tariff.Schedule = &TariffSchedule{OffPeakMultiplier: schedule.OffPeakMultiplier}
+		for _, card := range schedule.EffectiveRates {
+			tariff.Schedule.Cards = append(tariff.Schedule.Cards, DatedTariff{EffectiveFrom: card.EffectiveFrom,
+				Rates: legs(card.Input, card.Output, card.CacheRead, card.CacheWrite), LongContext: long(card.LongContext)})
+		}
+	}
+	return tariff
 }
 
 // CursorModelInfo is one resolved cursor row as a registry model.

@@ -110,7 +110,7 @@ var (
 	// entitlement), so a listing stays fresh only until the next sweep; the
 	// fetch sets no timeout.
 	factoryDroidDiscovery = &neoPiDiscovery{provider: "factory-droid", ttl: neoPiDiscoverySweepEvery, retry: 5 * time.Minute,
-		bundled: executor.FactoryDroidSeedModels, fetch: executor.FetchFactoryDroidModels, scope: factoryDroidDiscoveryScope,
+		bundled: executor.FactoryDroidKnownModels, fetch: executor.FetchFactoryDroidModels, scope: factoryDroidDiscoveryScope,
 		entries: map[string]*neoPiDiscoveryEntry{}}
 	// githubCopilotDiscovery lists GET /models on the account's Copilot
 	// endpoint: NeoPi's model manager default 2h cache TTL; the plan endpoint
@@ -182,7 +182,7 @@ func (d *neoPiDiscovery) models(a *coreauth.Auth, now time.Time) ([]*ModelInfo, 
 	defer d.mu.Unlock()
 	entry := d.entries[a.ID]
 	if entry == nil || entry.scope != d.scopeOf(a) {
-		return liveBundled(d.bundled(a)), true
+		return liveRefreshed(d.bundled(a)), true
 	}
 	// A successful empty listing stands for this cycle but, as in NeoPi's
 	// model manager, is not cached as authoritative: it retries after d.retry.
@@ -194,22 +194,22 @@ func (d *neoPiDiscovery) models(a *coreauth.Auth, now time.Time) ([]*ModelInfo, 
 	backingOff := !entry.failedAt.IsZero() && now.Sub(entry.failedAt) < d.retry
 	stale := !fresh && !backingOff && !entry.inFlight
 	if entry.models == nil {
-		return liveBundled(d.bundled(a)), stale
+		return liveRefreshed(d.bundled(a)), stale
 	}
 	// The served roster is the union of the listing and the known catalog: a
 	// known model the listing leaves out (pulled from discoverability, never
 	// announced, or not entitled to this account) stays offered, after the
 	// listed rows. An account that cannot serve it learns so through the
 	// conductor's per-account model cooldown on its model-not-found answer.
+	// Every row takes its provider's live values where the bundled catalog,
+	// not the listing, supplied them.
 	out := make([]*ModelInfo, 0, len(entry.models))
 	listed := make(map[string]bool, len(entry.models))
-	for _, model := range entry.models {
-		clone := *model
-		clone.NeoPi = model.NeoPi.Clone()
-		out = append(out, &clone)
+	for _, model := range liveRefreshed(entry.models) {
+		out = append(out, model)
 		listed[model.ID] = true
 	}
-	for _, model := range liveBundled(d.bundled(a)) {
+	for _, model := range liveRefreshed(d.bundled(a)) {
 		if !listed[model.ID] {
 			out = append(out, model)
 		}
@@ -217,13 +217,15 @@ func (d *neoPiDiscovery) models(a *coreauth.Auth, now time.Time) ([]*ModelInfo, 
 	return out, stale
 }
 
-// liveBundled returns copies of rows only the bundled catalog vouches for,
-// refreshed with their own provider's live models.dev limits and prices.
-func liveBundled(models []*ModelInfo) []*ModelInfo {
+// liveRefreshed returns copies of models refreshed with their own provider's
+// live models.dev limits and prices wherever the bundled catalog supplied
+// them (listing > live > bundled).
+func liveRefreshed(models []*ModelInfo) []*ModelInfo {
 	out := make([]*ModelInfo, len(models))
 	for i, model := range models {
 		clone := *model
-		registry.RefreshBundledFromLiveReference(&clone)
+		clone.NeoPi = model.NeoPi.Clone()
+		registry.RefreshFromLiveReference(&clone)
 		out[i] = &clone
 	}
 	return out

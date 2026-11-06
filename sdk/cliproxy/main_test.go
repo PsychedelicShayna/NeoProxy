@@ -9,6 +9,6 @@ import (
 // the machine: the default catalog address is a refused loopback port, and
 // tests that exercise the catalog point it at their own server.
 func TestMain(m *testing.M) {
-	neoPiModelsDevURL = "http://127.0.0.1:1/models.json.zstd"
+	setNeoPiModelsDevURL("http://127.0.0.1:1/models.json.zstd")
 	os.Exit(m.Run())
 }

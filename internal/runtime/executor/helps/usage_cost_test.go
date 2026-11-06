@@ -3,10 +3,24 @@ package helps
 import (
 	"math"
 	"testing"
+	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 )
+
+// completeDetail is a complete breakdown of uncached, cache-read and
+// cache-write input and output tokens.
+func completeDetail(uncached, cacheRead, cacheWrite, output int64) usage.Detail {
+	input := uncached + cacheRead + cacheWrite
+	return usage.Detail{TokenBreakdown: usage.TokenBreakdown{
+		SchemaVersion: usage.TokenAccountingSchemaVersion,
+		Quality:       usage.TokenAccountingQualityComplete,
+		TotalTokens:   input + output,
+		Input:         usage.TokenInputBreakdown{TotalTokens: input, UncachedTokens: uncached, CacheReadTokens: cacheRead, CacheWriteTokens: cacheWrite},
+		Output:        usage.TokenOutputBreakdown{TotalTokens: output, NonReasoningTokens: output},
+	}}
+}
 
 // A request is billed at the tariff of the model that actually served it:
 // when the upstream silently reroutes glm-5.2 to glm-5.3, the record is
@@ -59,32 +73,94 @@ func TestUsageCostIsPricedByTheServedModel(t *testing.T) {
 func TestUsageTariffSwitchesToLongContextRates(t *testing.T) {
 	tariff := registry.UsageTariff{Base: registry.NeoPiCost{Input: 1, Output: 1},
 		LongContext: &registry.LongContextTariff{InputThreshold: 100, Rates: registry.NeoPiCost{Input: 2, Output: 2}}}
-	if got := tariff.Cost(60, 40, 0, 10); math.Abs(got-70.0/1e6) > 1e-12 {
+	if got := tariff.Cost(registry.UsageTokens{Uncached: 60, CacheRead: 40, Output: 10}, time.Now()); math.Abs(got-70.0/1e6) > 1e-12 {
 		t.Errorf("at the threshold: %v, want base rates (70e-6)", got)
 	}
-	if got := tariff.Cost(61, 40, 0, 10); math.Abs(got-142.0/1e6) > 1e-12 {
+	if got := tariff.Cost(registry.UsageTokens{Uncached: 61, CacheRead: 40, Output: 10}, time.Now()); math.Abs(got-142.0/1e6) > 1e-12 {
 		t.Errorf("past the threshold: %v, want long-context rates (142e-6)", got)
 	}
 }
 
+// A dated card in force at the request time replaces the base rates and
+// long-context tier; a request before it pays the base rates.
+func TestUsageTariffUsesTheCardInForce(t *testing.T) {
+	from := time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)
+	tariff := registry.UsageTariff{Base: registry.NeoPiCost{Input: 1, Output: 1},
+		Schedule: &registry.TariffSchedule{OffPeakMultiplier: 1, Cards: []registry.DatedTariff{{EffectiveFrom: from.UnixMilli(), Rates: registry.NeoPiCost{Input: 3, Output: 3}}}}}
+	tokens := registry.UsageTokens{Uncached: 1_000_000, Output: 1_000_000}
+	if got := tariff.Cost(tokens, from.Add(-time.Second)); got != 2 {
+		t.Errorf("before the card: %v, want 2", got)
+	}
+	if got := tariff.Cost(tokens, from); got != 6 {
+		t.Errorf("from the card: %v, want 6", got)
+	}
+}
+
+// Reported one-hour cache writes bill at twice the input rate; five-minute
+// and unattributed writes at the cache-write rate (NeoPi's cacheWriteCost).
+func TestUsageCostSplitsCacheWritesByTTL(t *testing.T) {
+	const client = "usage-cost-ttl"
+	row := &registry.NeoPiModel{ID: "claude-ttl"}
+	row.SetTokenCost(registry.NeoPiCost{Input: 3, Output: 15, CacheRead: 0.3, CacheWrite: 3.75})
+	registry.GetGlobalRegistry().RegisterClient(client, "claude", []*registry.ModelInfo{{ID: "claude-ttl", NeoPi: row}})
+	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(client) })
+	detail := completeDetail(0, 0, 3_000_000, 0)
+	detail.CacheCreationTTL, detail.CacheCreation5mTokens, detail.CacheCreation1hTokens = true, 1_000_000, 1_000_000
+	record := (&UsageReporter{provider: "claude", authID: client, model: "claude-ttl"}).buildRecord(detail, false)
+	if want := 3.75 + 6 + 3.75; math.Abs(record.CostUSD-want) > 1e-9 {
+		t.Fatalf("cost %v, want %v", record.CostUSD, want)
+	}
+}
+
+// The selected account's row prices a request whose upstream reports that
+// row's own wire model: a long-context sibling sends its base model's id,
+// and a forced-prefix route reports the canonical id.
+func TestUsageCostKeepsTheSelectedRowForItsWireModel(t *testing.T) {
+	const client = "usage-cost-selected"
+	row := func(id, wire string, input float64) *registry.ModelInfo {
+		neoPi := &registry.NeoPiModel{ID: id, RequestModelID: wire}
+		neoPi.SetTokenCost(registry.NeoPiCost{Input: input, Output: input})
+		return &registry.ModelInfo{ID: id, NeoPi: neoPi}
+	}
+	prefixed := row("tenant/gpt-x", "", 4)
+	prefixed.MetadataModelID = "gpt-x"
+	registry.GetGlobalRegistry().RegisterClient(client, "usage-cost-selected-provider", []*registry.ModelInfo{
+		row("sonnet-x", "", 1), row("sonnet-x-1m", "sonnet-x", 2), prefixed})
+	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(client) })
+	detail := completeDetail(1_000_000, 0, 0, 0)
+	for _, tc := range []struct {
+		requested, served, wantModel string
+		wantCost                     float64
+	}{
+		{"sonnet-x-1m", "sonnet-x", "sonnet-x-1m", 2},
+		{"sonnet-x", "sonnet-x-1m", "sonnet-x-1m", 2},
+		{"gpt-x", "gpt-x", "gpt-x", 4},
+	} {
+		reporter := &UsageReporter{provider: "usage-cost-selected-provider", authID: client, model: tc.requested}
+		reporter.SetResponseModel(tc.served)
+		if record := reporter.buildRecord(detail, false); record.CostModel != tc.wantModel || math.Abs(record.CostUSD-tc.wantCost) > 1e-9 {
+			t.Errorf("%s served as %s: cost %v priced as %q, want %v as %q", tc.requested, tc.served, record.CostUSD, record.CostModel, tc.wantCost, tc.wantModel)
+		}
+	}
+}
+
 // A served model no registered row knows (a new model the catalog has not
-// caught up with) is priced from the live models.dev reference.
+// caught up with) is priced from its serving provider's live models.dev
+// reference, never another provider's.
 func TestUsageCostFallsBackToTheLiveReference(t *testing.T) {
 	payload := []byte(`{"groq":{"models":{"live-only-model":{"tool_call":true,"limit":{"context":131072,"output":8192},"cost":{"input":3,"output":4}}}}}`)
 	if !registry.SetLiveModelsDevReferences(payload) {
 		t.Fatal("fixture payload did not parse")
 	}
-	detail := usage.Detail{TokenBreakdown: usage.TokenBreakdown{
-		SchemaVersion: usage.TokenAccountingSchemaVersion,
-		Quality:       usage.TokenAccountingQualityComplete,
-		TotalTokens:   2_000_000,
-		Input:         usage.TokenInputBreakdown{TotalTokens: 1_000_000, UncachedTokens: 1_000_000},
-		Output:        usage.TokenOutputBreakdown{TotalTokens: 1_000_000, NonReasoningTokens: 1_000_000},
-	}}
-	reporter := &UsageReporter{provider: "usage-cost-live", model: "requested-model"}
-	reporter.SetResponseModel("live-only-model")
-	record := reporter.buildRecord(detail, false)
-	if record.CostModel != "live-only-model" || math.Abs(record.CostUSD-7) > 1e-9 {
-		t.Fatalf("cost %v priced as %q, want 7 as live-only-model", record.CostUSD, record.CostModel)
+	detail := completeDetail(1_000_000, 0, 0, 1_000_000)
+	for _, tc := range []struct {
+		provider, wantModel string
+		wantCost            float64
+	}{{"groq", "live-only-model", 7}, {"cerebras", "", 0}} {
+		reporter := &UsageReporter{provider: tc.provider, model: "requested-model"}
+		reporter.SetResponseModel("live-only-model")
+		if record := reporter.buildRecord(detail, false); record.CostModel != tc.wantModel || math.Abs(record.CostUSD-tc.wantCost) > 1e-9 {
+			t.Errorf("%s: cost %v priced as %q, want %v as %q", tc.provider, record.CostUSD, record.CostModel, tc.wantCost, tc.wantModel)
+		}
 	}
 }
