@@ -210,6 +210,9 @@ const seeds: Record<string, any[]> = {};
 		.map((spec: any) => buildModel(spec))
 		.filter((model: any) => model.api === "openai-responses" && !bundledIds.has(model.id));
 	seeds.openai = [...bundledOpenAI, ...unbundledOpenAI].map(project);
+	// Azure is catalog-only: its bundled rows (azure-openai-responses) are the
+	// whole catalog; NeoPi has no Azure discovery.
+	seeds.azure = getBundledModels("azure").map(project);
 }
 server.stop(true);
 const source = "NeoPi OWN seedModels + buildModel; provider model managers (resolveProviderModels)";

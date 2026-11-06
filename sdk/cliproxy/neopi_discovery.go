@@ -393,45 +393,58 @@ func metaDiscoveryFor(a *coreauth.Auth) *neoPiDiscovery {
 
 // neoPiResponsesModelsFor replaces the configured model list of an
 // openai-compatibility key at a Sakana, Abliteration or Bedrock Mantle address
-// with NeoPi's discovered catalog; any other account keeps fallback.
+// with NeoPi's discovered catalog, and of an Azure account with NeoPi's Azure
+// catalog; any other account keeps fallback.
 func (s *Service) neoPiResponsesModelsFor(a *coreauth.Auth, fallback []*ModelInfo) []*ModelInfo {
+	owner := strings.TrimSpace(a.Attributes["compat_name"])
+	if owner == "" {
+		owner = strings.TrimSpace(a.Provider)
+	}
+	if executor.ResponsesProviderOfAuth(a) == registry.ResponsesAzure {
+		// NeoPi has no Azure discovery: its catalog is the bundled rows, with
+		// limits and prices refreshed from the live reference.
+		return withConfiguredAliases(liveBundled(registry.ResponsesModels(registry.ResponsesAzure, owner, "openai-compatibility", nil)), fallback)
+	}
 	for _, d := range []*neoPiDiscovery{sakanaDiscovery, abliterationDiscovery, bedrockMantleDiscovery} {
 		if !d.serves(a) {
 			continue
 		}
-		owner := strings.TrimSpace(a.Attributes["compat_name"])
-		if owner == "" {
-			owner = strings.TrimSpace(a.Provider)
-		}
 		models := s.registerNeoPiDiscovered(d, a)
-		byID := make(map[string]*ModelInfo, len(models))
 		for _, model := range models {
 			model.OwnedBy = owner
-			byID[model.ID] = model
 		}
-		// Configured client-facing aliases ride on the canonical NeoPi rows: the
-		// upstream id and its bytes stay NeoPi's, the proxy's routing name stays
-		// the operator's.
-		for _, configured := range fallback {
-			if configured == nil || configured.ID == configured.MetadataModelID || configured.MetadataModelID == "" || byID[configured.ID] != nil {
-				continue
-			}
-			canonical := byID[configured.MetadataModelID]
-			if canonical == nil {
-				continue
-			}
-			alias := *canonical
-			alias.NeoPi = canonical.NeoPi.Clone()
-			alias.ID = configured.ID
-			alias.MetadataModelID = canonical.ID
-			if configured.DisplayName != "" {
-				alias.DisplayName = configured.DisplayName
-			}
-			models = append(models, &alias)
-		}
-		return models
+		return withConfiguredAliases(models, fallback)
 	}
 	return fallback
+}
+
+// withConfiguredAliases adds the configured client-facing aliases to an
+// account's NeoPi rows: each rides on its canonical row, so the upstream id
+// and its bytes stay NeoPi's and the proxy's routing name stays the
+// operator's.
+func withConfiguredAliases(models, configured []*ModelInfo) []*ModelInfo {
+	byID := make(map[string]*ModelInfo, len(models))
+	for _, model := range models {
+		byID[model.ID] = model
+	}
+	for _, entry := range configured {
+		if entry == nil || entry.ID == entry.MetadataModelID || entry.MetadataModelID == "" || byID[entry.ID] != nil {
+			continue
+		}
+		canonical := byID[entry.MetadataModelID]
+		if canonical == nil {
+			continue
+		}
+		alias := *canonical
+		alias.NeoPi = canonical.NeoPi.Clone()
+		alias.ID = entry.ID
+		alias.MetadataModelID = canonical.ID
+		if entry.DisplayName != "" {
+			alias.DisplayName = entry.DisplayName
+		}
+		models = append(models, &alias)
+	}
+	return models
 }
 
 // umansModelsFor replaces the (empty) configured model list of an

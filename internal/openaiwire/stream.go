@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/neopieffort"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/neopiretry"
 	"github.com/tidwall/gjson"
 )
@@ -95,6 +96,9 @@ type Turn struct {
 	Chain *Chain
 	// SupportsImageDetailOriginal is the model's compat for replay sanitization.
 	SupportsImageDetailOriginal bool
+	// EffortFallback retries a rejected reasoning effort with the nearest
+	// value the server accepts, once per value (Azure's buildParams loop).
+	EffortFallback bool
 }
 
 // replayUnsafe is isOpenAIResponsesReplayUnsafeEvent: once such an event
@@ -183,6 +187,7 @@ func (t *Turn) Run(ctx context.Context, emit func([]byte) error) error {
 		return b
 	}
 	body = finalize(body)
+	triedFallbacks := map[string]bool{}
 	for attempt := 0; ; attempt++ {
 		if output != nil {
 			output.reset()
@@ -204,6 +209,20 @@ func (t *Turn) Run(ctx context.Context, emit func([]byte) error) error {
 				body = finalize(params)
 				attempt--
 				continue
+			}
+		}
+		var httpErr *HTTPError
+		if t.EffortFallback && t.Chain == nil && !live && ctx.Err() == nil && errors.As(err, &httpErr) {
+			// The fallback rewrites the shaped params; the payload rules then
+			// run again on the rewritten body, so they keep the last word.
+			if fallback, ok := neopieffort.Resolve(httpErr.Status, httpErr.Body, params, false); ok && !triedFallbacks[fallback.Marker()] {
+				triedFallbacks[fallback.Marker()] = true
+				if rewritten, changed := neopieffort.Apply(params, fallback); changed {
+					params = rewritten
+					body = finalize(params)
+					attempt--
+					continue
+				}
 			}
 		}
 		var streamErr *StreamError

@@ -15,6 +15,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/openaiwire"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	log "github.com/sirupsen/logrus"
@@ -153,7 +154,7 @@ func (s *Service) refreshLiveModelReferences(ctx context.Context) {
 
 // reregisterNeoPiDiscovered re-registers every enabled account whose
 // published roster the live references enrich: those a NeoPi discovery
-// serves and xAI's discovered sign-ins and keys.
+// serves, xAI's discovered sign-ins and keys, and Azure accounts.
 func (s *Service) reregisterNeoPiDiscovered() {
 	if s == nil || s.coreManager == nil {
 		return
@@ -162,7 +163,7 @@ func (s *Service) reregisterNeoPiDiscovered() {
 		if a == nil || a.Disabled {
 			continue
 		}
-		enriched := xaiUsesModelDiscovery(a)
+		enriched := xaiUsesModelDiscovery(a) || executor.ResponsesProviderOfAuth(a) == registry.ResponsesAzure
 		for _, d := range neoPiDiscoveries {
 			enriched = enriched || d.serves(a)
 		}

@@ -149,12 +149,17 @@ func (e *NeoPiResponsesExecutor) shapeNeoPi(ctx context.Context, auth *cliproxya
 	conversation.NativeUserHistory = from == sdktranslator.FormatOpenAIResponse
 	options.SessionID = neoPiResponsesSessionID(e.Identifier(), req, opts)
 	var gateway *neopisession.Request
-	if model.Provider == registry.ResponsesOpenAI && e.binding == nil {
+	if (model.Provider == registry.ResponsesOpenAI || model.Provider == registry.ResponsesAzure) && e.binding == nil {
 		var sessionID string
 		if sessionID, gateway, err = e.neoPiGatewaySession(ctx, model, baseModel, req, opts); err != nil {
 			return ctx, nil, err
 		}
 		options.SessionID = sessionID
+		if model.Provider == registry.ResponsesAzure {
+			// Azure keeps no response chain; only the gateway's routing
+			// session reaches it, as its prompt cache key.
+			gateway = nil
+		}
 	}
 	if e.StreamSimple {
 		if options.MaxTokens == nil && model.MaxTokens > 0 {
@@ -166,6 +171,11 @@ func (e *NeoPiResponsesExecutor) shapeNeoPi(ctx context.Context, auth *cliproxya
 		// carry no caller include: only the compat's encrypted-reasoning
 		// include reaches the request.
 		options.Include = nil
+		// Nor a caller summary: only hideThinkingSummary (an explicit null)
+		// reaches the provider, which otherwise applies its own default.
+		if options.SummarySet && options.ReasoningSummary != "" {
+			options.SummarySet, options.ReasoningSummary = false, ""
+		}
 	}
 	if e.binding != nil {
 		options.SessionID = e.binding.session
@@ -174,7 +184,12 @@ func (e *NeoPiResponsesExecutor) shapeNeoPi(ctx context.Context, auth *cliproxya
 		}
 	}
 	responseFormat := cliproxyexecutor.ResponseFormatOrSource(opts)
-	shaped := openaiwire.ShapeResponses(model, conversation, options, token)
+	var shaped *openaiwire.Request
+	if model.Provider == registry.ResponsesAzure {
+		shaped = openaiwire.ShapeAzureResponses(model, conversation, options, token, neoPiAzureEndpoint(auth))
+	} else {
+		shaped = openaiwire.ShapeResponses(model, conversation, options, token)
+	}
 	unfinalized := shaped.Body
 	shaped.Body = helps.FinalizePayload(ctx, shaped.Body)
 	// NeoPi sets X-Stainless-Timeout over every other header it sends.
@@ -290,6 +305,14 @@ func (e *NeoPiResponsesExecutor) runNeoPi(ctx context.Context, auth *cliproxyaut
 			}
 			return response, err
 		},
+	}
+	if turn.model.Provider == registry.ResponsesAzure {
+		// Azure retries a rejected reasoning effort with the nearest accepted
+		// value; the rewrite starts from the shaped params so the payload
+		// rules run last on every body sent.
+		runner.Request = &openaiwire.Request{URL: turn.request.URL, Header: turn.request.Header, Body: turn.unfinalized}
+		runner.Finalize = func(body []byte) []byte { return helps.FinalizePayload(ctx, body) }
+		runner.EffortFallback = true
 	}
 	if turn.gateway != nil && openaiwire.StatefulEnabled(turn.model.Compat) {
 		// The lease keeps the conversation's entry out of eviction until the

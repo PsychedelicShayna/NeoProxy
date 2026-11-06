@@ -4,6 +4,7 @@ import (
 	"regexp"
 	"strings"
 
+	azureauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/azure"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/cloudflare"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/gitlabduo"
 	kiloauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/kilo"
@@ -11,6 +12,7 @@ import (
 	umansauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/umans"
 	zaiauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/zai"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/openaiwire"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
@@ -465,6 +467,19 @@ var providerCatalog = []ProviderInfo{
 		Fields: []ProviderField{
 			{ID: "accountId", Label: "Cloudflare account ID", Placeholder: "32-character account ID", Hint: "Shown on your Cloudflare dashboard's account overview."},
 			{ID: "gatewayId", Label: "AI Gateway ID", Placeholder: "default", Hint: "The name of the gateway under AI → AI Gateway."},
+		},
+		Plans: []ProviderPlan{}},
+	// Azure OpenAI: NeoPi's azure provider. NeoPi reads the resource, API
+	// version and deployment map from AZURE_OPENAI_*; each account here keeps
+	// its own. The key is not checked before it is added (no validate hook).
+	{ID: azureauth.Provider, Name: "Azure OpenAI", Vendor: "Microsoft", Hue: 230, Chroma: providerChroma, Methods: []string{"apiKey"},
+		APIKey: openAIKey(openaiwire.AzureResourceBaseURL("<resource>"), "Azure OpenAI key (not checked before it is added)", "https://portal.azure.com/#view/Microsoft_Azure_ProjectOxford/CognitiveServicesHub/~/OpenAI"),
+		Fields: []ProviderField{
+			{ID: "resource", Label: "Azure OpenAI resource", Placeholder: "my-resource",
+				Hint: "The resource name in https://my-resource.openai.azure.com. An administrator may enter a full endpoint instead, such as https://my-resource.cognitiveservices.azure.com/openai/v1."},
+			{ID: "apiVersion", Label: "API version", Placeholder: openaiwire.DefaultAzureAPIVersion, Hint: "Leave blank for v1.", Optional: true},
+			{ID: "deployments", Label: "Deployments", Placeholder: "gpt-5.5=my-gpt-55, gpt-4.1=prod-41",
+				Hint: "Model=deployment pairs for deployments not named after their model. Models not listed use their own name.", Optional: true},
 		},
 		Plans: []ProviderPlan{}},
 	// A LiteLLM proxy (NeoPi treats it as a proxy, not a local server): an

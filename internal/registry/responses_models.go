@@ -32,6 +32,10 @@ const (
 	// ResponsesOpenAI is NeoPi's first-party `openai` provider: an OpenAI
 	// Platform API key on the official Responses endpoint.
 	ResponsesOpenAI = "openai"
+	// ResponsesAzure is NeoPi's `azure` provider (azure-openai-responses): an
+	// Azure OpenAI key on its resource's Responses endpoint. Its catalog rows
+	// carry no address; the account supplies it.
+	ResponsesAzure = "azure"
 )
 
 // responsesNeoPiJSON is NeoPi's resolved catalogs for the Responses lane,
