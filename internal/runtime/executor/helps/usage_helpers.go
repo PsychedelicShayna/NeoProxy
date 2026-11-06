@@ -689,7 +689,11 @@ func (r *UsageReporter) usageCost(requested, served string, detail usage.Detail)
 	}
 	tariff, ok := registry.ModelTariff(registry.GetGlobalRegistry().GetModelInfo(priced, r.provider))
 	if !ok {
-		return 0, ""
+		// A model no registered row prices (one the catalog has not caught up
+		// with) is priced from the live models.dev reference when it has one.
+		if tariff, ok = registry.LiveTariff(priced); !ok {
+			return 0, ""
+		}
 	}
 	return tariff.Cost(breakdown.Input.UncachedTokens, breakdown.Input.CacheReadTokens, breakdown.Input.CacheWriteTokens, breakdown.Output.TotalTokens), priced
 }

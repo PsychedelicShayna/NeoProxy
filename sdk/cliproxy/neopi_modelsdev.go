@@ -3,6 +3,7 @@ package cliproxy
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -109,6 +110,66 @@ func neoPiFetchModelsDev(ctx context.Context, cfg *config.Config, auth *coreauth
 	session.mu.Lock()
 	defer session.mu.Unlock()
 	return session.payload
+}
+
+// liveReferencesDigest is the content digest of the models.dev payload the
+// live references were last built from.
+var liveReferencesDigest struct {
+	sync.Mutex
+	sum [32]byte
+}
+
+// reregisterAfterLiveReferences re-registers the accounts whose published
+// rosters the live references enrich; tests replace it.
+var reregisterAfterLiveReferences = (*Service).reregisterNeoPiDiscovered
+
+// refreshLiveModelReferences refetches the models.dev catalog over the
+// server's own route (revalidated with its ETag) and makes it the live
+// reference that fills limits and prices no provider or bundled row knows.
+// When its content changed, the accounts it enriches are re-registered so
+// their published models pick it up now rather than at their next listing.
+func (s *Service) refreshLiveModelReferences(ctx context.Context) {
+	var cfg *config.Config
+	if s != nil {
+		s.cfgMu.RLock()
+		cfg = s.cfg
+		s.cfgMu.RUnlock()
+	}
+	payload := neoPiFetchModelsDev(ctx, cfg, nil)
+	if len(payload) == 0 {
+		return
+	}
+	sum := sha256.Sum256(payload)
+	liveReferencesDigest.Lock()
+	changed := sum != liveReferencesDigest.sum && registry.SetLiveModelsDevReferences(payload)
+	if changed {
+		liveReferencesDigest.sum = sum
+	}
+	liveReferencesDigest.Unlock()
+	if changed {
+		reregisterAfterLiveReferences(s)
+	}
+}
+
+// reregisterNeoPiDiscovered re-registers every enabled account whose
+// published roster the live references enrich: those a NeoPi discovery
+// serves and xAI's discovered sign-ins and keys.
+func (s *Service) reregisterNeoPiDiscovered() {
+	if s == nil || s.coreManager == nil {
+		return
+	}
+	for _, a := range s.coreManager.List() {
+		if a == nil || a.Disabled {
+			continue
+		}
+		enriched := xaiUsesModelDiscovery(a)
+		for _, d := range neoPiDiscoveries {
+			enriched = enriched || d.serves(a)
+		}
+		if enriched {
+			s.refreshModelRegistrationForAuth(a)
+		}
+	}
 }
 
 // neoPiFetchModelsDevPayload is fetchCatalogPayload: a conditional GET that

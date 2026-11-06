@@ -218,13 +218,26 @@ func (d *neoPiDiscovery) models(a *coreauth.Auth, now time.Time) ([]*ModelInfo, 
 }
 
 // registerNeoPiDiscovered returns a's models for registration, queueing a
-// fetch when its listing is stale.
+// fetch when its listing is stale. Limits and prices neither the listing nor
+// the known catalog supplies are filled from the live models.dev reference.
 func (s *Service) registerNeoPiDiscovered(d *neoPiDiscovery, a *coreauth.Auth) []*ModelInfo {
 	models, stale := d.models(a, time.Now())
 	if stale {
 		s.queueNeoPiDiscovery(d, a)
 	}
-	return models
+	return enrichWithLiveReferences(models)
+}
+
+// enrichWithLiveReferences returns copies of models with what their own
+// sources left unknown filled from the live reference.
+func enrichWithLiveReferences(models []*ModelInfo) []*ModelInfo {
+	out := make([]*ModelInfo, len(models))
+	for i, model := range models {
+		clone := *model
+		registry.EnrichWithLiveReference(&clone)
+		out[i] = &clone
+	}
+	return out
 }
 
 // queueNeoPiDiscovery fetches a's listing in the background unless a fetch
@@ -310,12 +323,14 @@ func forgetNeoPiDiscovery(id string) {
 func (s *Service) runNeoPiDiscovery(ctx context.Context) {
 	ticker := time.NewTicker(neoPiDiscoverySweepEvery)
 	defer ticker.Stop()
+	s.refreshLiveModelReferences(ctx)
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
 		}
+		s.refreshLiveModelReferences(ctx)
 		if s.coreManager == nil {
 			continue
 		}
