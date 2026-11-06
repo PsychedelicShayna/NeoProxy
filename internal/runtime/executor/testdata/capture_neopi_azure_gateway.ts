@@ -214,6 +214,26 @@ const scenarios: Scenario[] = [
 	),
 	one("function-interrupted-call", responsesTurn([...r1, toolCall, { role: "user", content: [{ type: "input_text", text: "Next?" }] }], [hello(2)], { tools: [responsesLookup] })),
 	one("function-orphan-output", responsesTurn([...r1, { type: "function_call_output", call_id: "call_9", output: "lost" }, { role: "user", content: [{ type: "input_text", text: "Next?" }] }], [hello(2)], { tools: [responsesLookup] })),
+	one(
+		"history-assistant-text-between-call-and-result",
+		responsesTurn([...r1, toolCall, { role: "assistant", content: "Continuing." }, { type: "function_call_output", call_id: "call_1", output: "found" }], [hello(2)], { tools: [responsesLookup] }),
+	),
+	one(
+		"history-reused-call-id",
+		responsesTurn(
+			[...r1, toolCall, { type: "function_call_output", call_id: "call_1", output: "first" }, { role: "user", content: [{ type: "input_text", text: "Next?" }] }, call("fc_2", "call_1", "lookup", '{"query":"y"}'), { type: "function_call_output", call_id: "call_1", output: "second" }],
+			[hello(2)],
+			{ tools: [responsesLookup] },
+		),
+	),
+	one("computer-native-composite-output-id", responsesTurn([...r1, computerCall(clickAction), screenshot({ call_id: "call_c1|ctc_echo" }), { role: "user", content: [{ type: "input_text", text: "Next?" }] }], [hello(2)], { tools: [computerTool] })),
+	one("computer-screenshot-answers-function", responsesTurn([...r1, toolCall, screenshot({ call_id: "call_1" }), { role: "user", content: [{ type: "input_text", text: "Next?" }] }], [hello(2)], { tools: [computerTool, responsesLookup] })),
+	one("computer-function-output-answers-computer", responsesTurn([...r1, computerCall(clickAction), { type: "function_call_output", call_id: "call_c1", output: "crashed" }, { role: "user", content: [{ type: "input_text", text: "Next?" }] }], [hello(2)], { tools: [computerTool] })),
+	one("computer-plain-function-output-answers-computer", responsesTurn([...r1, computerCall(clickAction), { type: "function_call_output", call_id: "call_c1", output: "crashed" }, { role: "user", content: [{ type: "input_text", text: "Next?" }] }], [hello(2)], { tools: [computerTool] }, PLAIN)),
+	one(
+		"computer-reply-single-action",
+		responsesTurn(r1, [respond("resp_1", { id: "cu_9", type: "computer_call", call_id: "call_c9", action: { type: "click", button: "left", x: 1, y: 2 }, status: "completed" })], { tools: [computerTool] }),
+	),
 	// Failures.
 	one("error-400", chatTurn(h1, [azureError(400, "Unsupported value: 'temperature'.", "unsupported_value", "temperature")])),
 	one("error-429-then-success", chatTurn(h1, [{ status: 429, body: JSON.stringify({ error: { message: "Rate limit reached.", code: "429" } }) }, hello(1)])),

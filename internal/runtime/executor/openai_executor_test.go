@@ -115,10 +115,24 @@ func (s *openAIGatewayServer) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 }
 
 // openAIClientTurn is what a client read: the chat turn, or for a Responses
-// client the output text and the error.
+// client the output text, its computer calls and the error.
 type openAIClientTurn struct {
-	Chat amazonBedrockTurn
-	Text string
+	Chat     amazonBedrockTurn
+	Text     string
+	Computer []string
+}
+
+// openAIResponsesComputerCalls are the computer_call items a Responses SSE
+// client receives as done.
+func openAIResponsesComputerCalls(lines []string) []string {
+	var calls []string
+	for _, line := range lines {
+		event := gjson.Parse(strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "data:")))
+		if event.Get("type").String() == "response.output_item.done" && event.Get("item.type").String() == "computer_call" {
+			calls = append(calls, event.Get("item").Raw)
+		}
+	}
+	return calls
 }
 
 func runOpenAITurn(ctx context.Context, t *testing.T, exec *NeoPiResponsesExecutor, auth *cliproxyauth.Auth, route, body string, info *registry.ModelInfo) openAIClientTurn {
@@ -156,7 +170,7 @@ func runOpenAITurn(ctx context.Context, t *testing.T, exec *NeoPiResponsesExecut
 		return openAIClientTurn{Chat: amazonBedrockTurn{Error: failure.Error()}}
 	}
 	if route == "responses" {
-		return openAIClientTurn{Text: openAIResponsesText(lines)}
+		return openAIClientTurn{Text: openAIResponsesText(lines), Computer: openAIResponsesComputerCalls(lines)}
 	}
 	return openAIClientTurn{Chat: summarizeAmazonBedrockStream(lines)}
 }
@@ -182,7 +196,8 @@ func openAIResponsesText(lines []string) string {
 // wrote to its own log directory, which has no counterpart.
 func openAIClientWant(route, body, reply string) openAIClientTurn {
 	if route == "responses" {
-		return openAIClientTurn{Text: openAIResponsesText(strings.Split(reply, "\n"))}
+		lines := strings.Split(reply, "\n")
+		return openAIClientTurn{Text: openAIResponsesText(lines), Computer: openAIResponsesComputerCalls(lines)}
 	}
 	if !gjson.Get(body, "stream").Bool() {
 		return openAIClientTurn{Chat: amazonBedrockTurn{Content: gjson.Get(reply, "choices.0.message.content").String(),
@@ -309,7 +324,7 @@ func openAIClientView(turn openAIClientTurn) openAIClientTurn {
 		id, _, _ = strings.Cut(id, "|")
 		calls[i] = id + " " + rest
 	}
-	return openAIClientTurn{Text: turn.Text, Chat: amazonBedrockTurn{Content: chat.Content, Reasoning: strings.TrimRight(chat.Reasoning, "\n"),
+	return openAIClientTurn{Text: turn.Text, Computer: turn.Computer, Chat: amazonBedrockTurn{Content: chat.Content, Reasoning: strings.TrimRight(chat.Reasoning, "\n"),
 		Finish: chat.Finish, ToolCalls: calls, Error: openAIUpstreamMessage(chat.Error)}}
 }
 

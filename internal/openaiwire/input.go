@@ -3,6 +3,7 @@ package openaiwire
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"unicode/utf16"
 
@@ -44,9 +45,7 @@ func buildInput(raw []json.RawMessage, compat *registry.NeoPiCompat, reconstruct
 	}
 	items := codexwire.SanitizeHistoryReplay(raw, compat.SupportsImageDetailOriginal)
 	if reconstructAssistantHistory {
-		items = reconstructAssistantMessages(items)
-		items = pairGatewayToolResults(items, computerUse)
-		items = reconstructComputerItems(items, computerUse)
+		items = reconstructGatewayHistory(items, computerUse)
 	}
 	items = adaptReplayItems(items, computerUse)
 	items = ensureRequiredReasoningReplay(items, replay)
@@ -157,75 +156,230 @@ func withRequiredReasoningText(item json.RawMessage) json.RawMessage {
 	return filled
 }
 
-// reconstructAssistantMessages is the Responses server's outputTextOf followed
-// by convertResponsesAssistantMessage. Native replay has already sanitized the
-// other input items; only reconstructed assistant text receives output status.
-func reconstructAssistantMessages(items []json.RawMessage) []json.RawMessage {
-	out := make([]json.RawMessage, 0, len(items))
-	for _, item := range items {
-		message := gjson.ParseBytes(item)
-		kind := message.Get("type")
-		if message.Get("role").String() != "assistant" ||
-			(kind.Exists() && kind.Type != gjson.Null && kind.String() != "message") {
-			out = append(out, item)
-			continue
-		}
-		var text strings.Builder
-		content := message.Get("content")
-		if content.Type == gjson.String {
-			text.WriteString(content.String())
-		} else {
-			for _, part := range content.Array() {
-				switch part.Get("type").String() {
-				case "output_text", "text":
-					text.WriteString(part.Get("text").String())
-				case "refusal":
-					text.WriteString("[refusal: ")
-					text.WriteString(part.Get("refusal").String())
-					text.WriteByte(']')
-				}
+// isAssistantMessage reports an explicit assistant message item.
+func isAssistantMessage(item gjson.Result) bool {
+	kind := item.Get("type")
+	return item.Get("role").String() == "assistant" && (!kind.Exists() || kind.Type == gjson.Null || kind.String() == "message")
+}
+
+// reconstructAssistantMessage is the Responses server's outputTextOf followed
+// by convertResponsesAssistantMessage; ok is false when it carries no text.
+// Only reconstructed assistant text receives output status.
+func reconstructAssistantMessage(message gjson.Result) (json.RawMessage, bool) {
+	var text strings.Builder
+	content := message.Get("content")
+	if content.Type == gjson.String {
+		text.WriteString(content.String())
+	} else {
+		for _, part := range content.Array() {
+			switch part.Get("type").String() {
+			case "output_text", "text":
+				text.WriteString(part.Get("text").String())
+			case "refusal":
+				text.WriteString("[refusal: ")
+				text.WriteString(part.Get("refusal").String())
+				text.WriteByte(']')
 			}
 		}
-		if text.Len() == 0 {
-			continue
-		}
-		fields := []jsjson.Field{
-			{Name: "type", Value: jsjson.Marshal("message")},
-			{Name: "role", Value: jsjson.Marshal("assistant")},
-			{Name: "content", Value: jsjson.Marshal([]json.RawMessage{jsjson.Object(
-				jsjson.Field{Name: "type", Value: jsjson.Marshal("output_text")},
-				jsjson.Field{Name: "text", Value: jsjson.Marshal(strings.ToValidUTF8(text.String(), "\uFFFD"))},
-				jsjson.Field{Name: "annotations", Value: json.RawMessage("[]")},
-			)})},
-			{Name: "status", Value: jsjson.Marshal("completed")},
-		}
-		// outputTextOf carries a signature for these two phases even without an
-		// incoming id. The converter drops unpaired message ids, not the phase.
-		if phase := message.Get("phase").String(); phase == "commentary" || phase == "final_answer" {
-			fields = append(fields, jsjson.Field{Name: "phase", Value: jsjson.Marshal(phase)})
-		}
-		out = append(out, jsjson.Object(fields...))
 	}
-	return out
+	if text.Len() == 0 {
+		return nil, false
+	}
+	fields := []jsjson.Field{
+		{Name: "type", Value: jsjson.Marshal("message")},
+		{Name: "role", Value: jsjson.Marshal("assistant")},
+		{Name: "content", Value: jsjson.Marshal([]json.RawMessage{jsjson.Object(
+			jsjson.Field{Name: "type", Value: jsjson.Marshal("output_text")},
+			jsjson.Field{Name: "text", Value: jsjson.Marshal(strings.ToValidUTF8(text.String(), "\uFFFD"))},
+			jsjson.Field{Name: "annotations", Value: json.RawMessage("[]")},
+		)})},
+		{Name: "status", Value: jsjson.Marshal("completed")},
+	}
+	// outputTextOf carries a signature for these two phases even without an
+	// incoming id. The converter drops unpaired message ids, not the phase.
+	if phase := message.Get("phase").String(); phase == "commentary" || phase == "final_answer" {
+		fields = append(fields, jsjson.Field{Name: "phase", Value: jsjson.Marshal(phase)})
+	}
+	return jsjson.Object(fields...), true
 }
 
 // noResultProvided is the text of transformMessages' synthetic tool result.
 const noResultProvided = "No result provided"
 
-// pairGatewayToolResults is transformMessages' result pairing over the
-// Responses server's history, where consecutive assistant items form one
-// assistant turn. A call whose result has not arrived when its turn ends (at
-// the next turn, a user, developer or system item, or the end of input) takes
-// the earliest later result for it, else a synthetic "No result provided"
-// one. A result answering no call becomes a stale-tool-result user note, or
-// nothing when a call still awaits its result or the note would be empty; a
-// result outside its call's window is dropped where it stands.
-func pairGatewayToolResults(items []json.RawMessage, computerUse bool) []json.RawMessage {
-	type call struct{ id, kind string }
-	valid := map[string]bool{}
+// maxToolCallIDLength is MAX_TOOL_CALL_ID_LENGTH.
+const maxToolCallIDLength = 64
+
+// gatewayItem is how the Responses server files a history item: an explicit
+// assistant message opens a new assistant turn; reasoning and tool calls
+// join the last message when it is an assistant turn and open one otherwise;
+// tool outputs are tool results; anything else is a non-assistant message.
+type gatewayItem int
+
+const (
+	gatewayOther gatewayItem = iota
+	gatewayAssistantMessage
+	gatewayAssistantPart
+	gatewayResult
+)
+
+func classifyGatewayItem(item gjson.Result) gatewayItem {
+	kind := item.Get("type").String()
+	switch {
+	case isAssistantMessage(item):
+		return gatewayAssistantMessage
+	case toolCallKind(kind) != "" || kind == "reasoning":
+		return gatewayAssistantPart
+	case toolOutputKind(kind) != "":
+		return gatewayResult
+	}
+	return gatewayOther
+}
+
+// gatewayTurns walks items in the Responses server's assistant turns,
+// reporting each item's class and whether it opens a new assistant turn.
+func gatewayTurns(items []json.RawMessage, visit func(index int, item gjson.Result, class gatewayItem, opens bool)) {
+	inAssistant := false
+	for index, raw := range items {
+		item := gjson.ParseBytes(raw)
+		class := classifyGatewayItem(item)
+		opens := class == gatewayAssistantMessage || class == gatewayAssistantPart && !inAssistant
+		inAssistant = class == gatewayAssistantMessage || class == gatewayAssistantPart
+		visit(index, item, class, opens)
+	}
+}
+
+// responsesCallID is normalizeResponsesToolCallId's callId: the wire call_id
+// of a composite `call_id|item_id` id is its first segment.
+func responsesCallID(id string) string {
+	if sep := strings.IndexAny(id, "\n|"); sep > 0 {
+		return id[:sep]
+	}
+	return id
+}
+
+// gatewayCallComponents are the call_ components of every tool call in the
+// history; the Responses server mints all its calls Responses-family.
+func gatewayCallComponents(items []json.RawMessage) map[string]bool {
+	components := map[string]bool{}
+	for _, item := range items {
+		if toolCallKind(gjson.GetBytes(item, "type").String()) != "" {
+			id := callID(item)
+			if pipe := strings.IndexByte(id, '|'); pipe > 0 {
+				id = id[:pipe]
+			}
+			components[id] = true
+		}
+	}
+	return components
+}
+
+// pairingKey is toolCallPairingKey: a composite id whose call_ component a
+// call minted pairs on that component, any other id on itself.
+func pairingKey(id string, components map[string]bool) string {
+	if pipe := strings.IndexByte(id, '|'); pipe > 0 && components[id[:pipe]] {
+		return id[:pipe]
+	}
+	return id
+}
+
+// appendDuplicateSuffix is appendDuplicateSuffix: the suffix lands on every
+// segment of a composite id, each segment kept within the id length budget.
+func appendDuplicateSuffix(id, suffix string) string {
+	segments := strings.Split(id, "|")
+	for i, segment := range segments {
+		if len(segment)+len(suffix) > maxToolCallIDLength {
+			segment = segment[:max(0, maxToolCallIDLength-len(suffix))]
+		}
+		segments[i] = segment + suffix
+	}
+	return strings.Join(segments, "|")
+}
+
+// withCallID replaces an item's call_id.
+func withCallID(item json.RawMessage, id string) json.RawMessage {
+	if callID(item) == id {
+		return item
+	}
+	if rewritten, err := sjson.SetBytes(item, "call_id", id); err == nil {
+		return rewritten
+	}
+	return item
+}
+
+// deduplicateGatewayCallIDs is deduplicateToolCallIds: a call id reused by a
+// later call takes a _dupN suffix, and the result that follows it is routed
+// to the renamed call. A turn's first use of an id drops renames still
+// pending from earlier turns, whose results never arrived.
+func deduplicateGatewayCallIDs(items []json.RawMessage, components map[string]bool) []json.RawMessage {
+	out := slices.Clone(items)
+	seen := map[string]int{}
+	rewrites := map[string][]string{}
+	var touched map[string]bool
+	gatewayTurns(items, func(index int, item gjson.Result, class gatewayItem, opens bool) {
+		if opens {
+			touched = map[string]bool{}
+		}
+		id := callID(items[index])
+		key := pairingKey(id, components)
+		switch {
+		case class == gatewayResult:
+			queue := rewrites[key]
+			if len(queue) == 0 {
+				return
+			}
+			if rewrites[key] = queue[1:]; len(rewrites[key]) == 0 {
+				delete(rewrites, key)
+			}
+			if queue[0] != "" {
+				out[index] = withCallID(items[index], queue[0])
+			}
+		case class == gatewayAssistantPart && toolCallKind(item.Get("type").String()) != "":
+			if !touched[key] {
+				touched[key] = true
+				delete(rewrites, key)
+			}
+			previous := seen[key]
+			if previous == 0 {
+				seen[key] = 1
+				rewrites[key] = append(rewrites[key], "")
+				return
+			}
+			duplicate := previous
+			replacement := appendDuplicateSuffix(id, fmt.Sprintf("_dup%d", duplicate))
+			for seen[pairingKey(replacement, components)] > 0 {
+				duplicate++
+				replacement = appendDuplicateSuffix(id, fmt.Sprintf("_dup%d", duplicate))
+			}
+			seen[key], seen[pairingKey(replacement, components)] = duplicate+1, 1
+			rewrites[key] = append(rewrites[key], replacement)
+			out[index] = withCallID(items[index], replacement)
+		}
+	})
+	return out
+}
+
+// reconstructGatewayHistory is the Responses server's history as the
+// provider receives it: parsed into assistant turns (assistant text
+// reconstructed as completed output_text), passed through
+// transformMessages' call-id deduplication and result pairing, and each call
+// and result encoded by its call's kind and the model's computer-use support.
+//
+// Pairing: a call whose result has not arrived when its turn ends (at the
+// next turn, a non-assistant message, or the end of input) takes the
+// earliest later result for it, else a synthetic "No result provided" one. A
+// result answering no call becomes a stale-tool-result user note, or nothing
+// when a call still awaits its result or the note would be empty; a result
+// outside its call's window is dropped where it stands.
+func reconstructGatewayHistory(items []json.RawMessage, computerUse bool) []json.RawMessage {
+	components := gatewayCallComponents(items)
+	items = deduplicateGatewayCallIDs(items, components)
+	type call struct {
+		id, key, kind string
+	}
+	kinds := map[string]string{}
 	for _, item := range items {
 		if kind := toolCallKind(gjson.GetBytes(item, "type").String()); kind != "" {
-			valid[callID(item)] = true
+			kinds[pairingKey(callID(item), components)] = kind
 		}
 	}
 	out := make([]json.RawMessage, 0, len(items))
@@ -233,131 +387,274 @@ func pairGatewayToolResults(items []json.RawMessage, computerUse bool) []json.Ra
 	consumed := map[int]bool{}
 	var pending []call
 	start := -1
-	inTurn := false
 	flush := func() {
 		for _, c := range pending {
-			if resolved[c.id] {
+			if resolved[c.key] {
 				continue
 			}
-			resolved[c.id] = true
-			if later := laterToolResult(items, start, c.id, consumed); later >= 0 {
+			resolved[c.key] = true
+			if later := laterToolResult(items, start, c.key, components, consumed); later >= 0 {
 				consumed[later] = true
-				out = append(out, items[later])
+				out = append(out, encodeGatewayResult(c.kind, gjson.ParseBytes(items[later]), "", computerUse))
 				continue
 			}
-			out = append(out, syntheticToolResult(c.id, c.kind, computerUse))
+			out = append(out, encodeGatewayResult(c.kind, gjson.Result{}, c.id, computerUse))
 		}
 		pending = nil
 	}
-	for index, item := range items {
-		parsed := gjson.ParseBytes(item)
-		kind := parsed.Get("type").String()
-		switch {
-		case toolCallKind(kind) != "" || kind == "reasoning" || parsed.Get("role").String() == "assistant":
-			if !inTurn {
-				flush()
-				start, inTurn = index, true
+	gatewayTurns(items, func(index int, item gjson.Result, class gatewayItem, opens bool) {
+		if opens {
+			flush()
+			start = index
+		}
+		switch class {
+		case gatewayAssistantMessage:
+			if message, ok := reconstructAssistantMessage(item); ok {
+				out = append(out, message)
 			}
-			if callKind := toolCallKind(kind); callKind != "" {
-				pending = append(pending, call{id: callID(item), kind: callKind})
+		case gatewayAssistantPart:
+			kind := toolCallKind(item.Get("type").String())
+			if kind == "" {
+				out = append(out, items[index])
+				return
 			}
-			out = append(out, item)
-		case toolOutputKind(kind) != "":
-			inTurn = false
-			id := callID(item)
-			if consumed[index] || resolved[id] {
-				continue
+			id := callID(items[index])
+			pending = append(pending, call{id: id, key: pairingKey(id, components), kind: kind})
+			out = append(out, encodeGatewayCall(kind, item, items[index], computerUse))
+		case gatewayResult:
+			id := callID(items[index])
+			key := pairingKey(id, components)
+			if consumed[index] || resolved[key] {
+				return
 			}
-			waiting, answers := false, false
+			waiting, answers := false, ""
 			for _, c := range pending {
-				waiting = waiting || !resolved[c.id]
-				answers = answers || c.id == id
+				waiting = waiting || !resolved[c.key]
+				if c.key == key {
+					answers = c.kind
+				}
 			}
 			switch {
-			case answers:
-				resolved[id] = true
-				out = append(out, item)
-			case !valid[id] && !waiting:
-				if note := staleToolResult(parsed, id); note != nil {
+			case answers != "":
+				resolved[key] = true
+				out = append(out, encodeGatewayResult(answers, item, "", computerUse))
+			case kinds[key] == "" && !waiting:
+				if note := staleToolResult(item, id); note != nil {
 					out = append(out, note)
 				}
 			}
 		default:
-			inTurn = false
 			flush()
-			out = append(out, item)
+			out = append(out, items[index])
 		}
-	}
+	})
 	flush()
 	return out
 }
 
 // laterToolResult is takeRealToolResult: the earliest unconsumed result for
-// id positioned after the call's turn began, or -1.
-func laterToolResult(items []json.RawMessage, after int, id string, consumed map[int]bool) int {
+// key positioned after the call's turn began, or -1.
+func laterToolResult(items []json.RawMessage, after int, key string, components map[string]bool, consumed map[int]bool) int {
 	for index := after + 1; index < len(items); index++ {
-		if !consumed[index] && toolOutputKind(gjson.GetBytes(items[index], "type").String()) != "" && callID(items[index]) == id {
+		if !consumed[index] && toolOutputKind(gjson.GetBytes(items[index], "type").String()) != "" &&
+			pairingKey(callID(items[index]), components) == key {
 			return index
 		}
 	}
 	return -1
 }
 
-// syntheticToolResult is the "No result provided" result as the provider
-// encodes it: a function output, or for a computer call the note
-// appendResponsesToolResultMessages writes in place of a screenshot.
-func syntheticToolResult(id, kind string, computerUse bool) json.RawMessage {
+// computerActions is the computer call's actions: its non-empty actions
+// list, else its single action, else none.
+func computerActions(call gjson.Result) json.RawMessage {
+	if list := call.Get("actions"); list.IsArray() && len(list.Array()) > 0 {
+		return jsjson.Normalize([]byte(list.Raw))
+	}
+	if action := call.Get("action"); jsTruthy(action) {
+		return jsjson.Marshal([]json.RawMessage{jsjson.Normalize([]byte(action.Raw))})
+	}
+	return json.RawMessage("[]")
+}
+
+// NormalizeComputerCallEvent rewrites the computer_call items of an upstream
+// Responses stream event into the shape NeoPi's Responses server re-encodes
+// them in (computerCallMetadata, then its added/done/output encoders): id,
+// call_id, actions as a list, pending_safety_checks (default none) and the
+// status, in_progress when added and completed otherwise. Other events are
+// returned unchanged.
+func NormalizeComputerCallEvent(event []byte) []byte {
+	switch gjson.GetBytes(event, "type").String() {
+	case "response.output_item.added":
+		return normalizeComputerItemAt(event, "item", "in_progress")
+	case "response.output_item.done":
+		return normalizeComputerItemAt(event, "item", "completed")
+	case "response.completed", "response.incomplete", "response.done":
+		for index := range gjson.GetBytes(event, "response.output").Array() {
+			event = normalizeComputerItemAt(event, fmt.Sprintf("response.output.%d", index), "completed")
+		}
+	}
+	return event
+}
+
+func normalizeComputerItemAt(event []byte, path, status string) []byte {
+	item := gjson.GetBytes(event, path)
+	if item.Get("type").String() != "computer_call" {
+		return event
+	}
+	fields := []jsjson.Field{{Name: "type", Value: jsjson.Marshal("computer_call")}}
+	if id := item.Get("id"); id.Exists() {
+		fields = append(fields, jsjson.Field{Name: "id", Value: jsjson.Normalize([]byte(id.Raw))})
+	}
+	checks := json.RawMessage("[]")
+	if pending := item.Get("pending_safety_checks"); pending.Exists() && pending.Type != gjson.Null {
+		checks = jsjson.Normalize([]byte(pending.Raw))
+	}
+	fields = append(fields,
+		jsjson.Field{Name: "call_id", Value: jsjson.Marshal(item.Get("call_id").String())},
+		jsjson.Field{Name: "actions", Value: computerActions(item)},
+		jsjson.Field{Name: "pending_safety_checks", Value: checks},
+		jsjson.Field{Name: "status", Value: jsjson.Marshal(status)},
+	)
+	if rewritten, err := sjson.SetRawBytes(event, path, jsjson.Object(fields...)); err == nil {
+		return rewritten
+	}
+	return event
+}
+
+// encodeGatewayCall is convertResponsesAssistantMessage's tool call on its
+// wire call_id: a computer call natively (a completed computer_call whose
+// actions are always a list) or, without computer use, as a note carrying
+// only its actions.
+func encodeGatewayCall(kind string, call gjson.Result, raw json.RawMessage, computerUse bool) json.RawMessage {
+	id := responsesCallID(call.Get("call_id").String())
+	if kind != "computer" {
+		return withCallID(raw, id)
+	}
+	actions := computerActions(call)
+	if !computerUse {
+		return assistantNote(fmt.Sprintf("[Previous computer call; call_id=%s]: %s", id, actions))
+	}
+	fields := []jsjson.Field{{Name: "type", Value: jsjson.Marshal("computer_call")}}
+	if itemID := call.Get("id"); itemID.Exists() {
+		fields = append(fields, jsjson.Field{Name: "id", Value: jsjson.Normalize([]byte(itemID.Raw))})
+	}
+	fields = append(fields, jsjson.Field{Name: "call_id", Value: jsjson.Marshal(id)}, jsjson.Field{Name: "actions", Value: actions})
+	if checks := call.Get("pending_safety_checks"); checks.Exists() {
+		fields = append(fields, jsjson.Field{Name: "pending_safety_checks", Value: jsjson.Normalize([]byte(checks.Raw))})
+	}
+	return jsjson.Object(append(fields, jsjson.Field{Name: "status", Value: jsjson.Marshal("completed")})...)
+}
+
+// encodeGatewayResult is appendResponsesToolResultMessages for a result
+// answering a call of callKind: a screenshot answering a computer call
+// natively (or as a note without computer use); any other result of a
+// computer call as the failed-before-a-screenshot note (or an orphan note
+// without computer use); a screenshot answering a function call as an empty
+// function output. A zero result is transformMessages' synthetic "No result
+// provided" for the call syntheticID.
+func encodeGatewayResult(callKind string, result gjson.Result, syntheticID string, computerUse bool) json.RawMessage {
+	id := syntheticID
+	screenshot := false
+	if result.Exists() {
+		id = result.Get("call_id").String()
+		screenshot = toolOutputKind(result.Get("type").String()) == "computer"
+	}
+	id = responsesCallID(id)
 	switch {
-	case kind != "computer":
+	case callKind == "computer" && screenshot:
+		output := result.Get("output")
+		if !computerUse {
+			text := ""
+			if output.Exists() {
+				text = string(jsjson.Normalize([]byte(output.Raw)))
+			}
+			return assistantNote(fmt.Sprintf("[Previous computer result; call_id=%s]: %s", id, text))
+		}
+		fields := []jsjson.Field{{Name: "type", Value: jsjson.Marshal("computer_call_output")}, {Name: "call_id", Value: jsjson.Marshal(id)}}
+		if output.Exists() {
+			fields = append(fields, jsjson.Field{Name: "output", Value: jsjson.Normalize([]byte(output.Raw))})
+		}
+		checks := json.RawMessage("[]")
+		if acknowledged := result.Get("acknowledged_safety_checks"); acknowledged.Exists() && acknowledged.Type != gjson.Null {
+			checks = jsjson.Normalize([]byte(acknowledged.Raw))
+		}
+		return jsjson.Object(append(fields, jsjson.Field{Name: "acknowledged_safety_checks", Value: checks})...)
+	case callKind == "computer":
+		text := noResultProvided
+		if result.Exists() {
+			text = truncateOutputNote(strings.Join(functionOutputTexts(result.Get("output")), "\n"))
+		}
+		if computerUse {
+			return assistantNote(fmt.Sprintf("[Computer tool failed before a screenshot was produced; call_id=%s]: %s", id, text))
+		}
+		return assistantNote(fmt.Sprintf("[Orphan computer result; call_id=%s]: %s", id, text))
+	case screenshot || !result.Exists():
+		output := ""
+		if !result.Exists() {
+			output = noResultProvided
+		}
 		return jsjson.Object(
 			jsjson.Field{Name: "type", Value: jsjson.Marshal("function_call_output")},
 			jsjson.Field{Name: "call_id", Value: jsjson.Marshal(id)},
-			jsjson.Field{Name: "output", Value: jsjson.Marshal(noResultProvided)},
+			jsjson.Field{Name: "output", Value: jsjson.Marshal(output)},
 		)
-	case computerUse:
-		return assistantNote(fmt.Sprintf("[Computer tool failed before a screenshot was produced; call_id=%s]: %s", id, noResultProvided))
 	}
-	return assistantNote(fmt.Sprintf("[Orphan computer result; call_id=%s]: %s", id, noResultProvided))
+	return withCallID(json.RawMessage(result.Raw), id)
+}
+
+// truncateOutputNote caps a note's tool output at orphanOutputLimit UTF-16
+// units, marking the cut.
+func truncateOutputNote(text string) string {
+	if units := utf16.Encode([]rune(text)); len(units) > orphanOutputLimit {
+		return string(utf16.Decode(units[:orphanOutputLimit])) + "\n...[truncated]"
+	}
+	return text
+}
+
+// functionOutputTexts is the text parts functionOutputContent reads from a
+// tool output: a string whole; an array's input_text blocks each, with
+// output_text, text and refusal blocks run together between them.
+func functionOutputTexts(value gjson.Result) []string {
+	switch {
+	case value.Type == gjson.String:
+		return []string{value.String()}
+	case !value.IsArray():
+		return []string{""}
+	}
+	var parts []string
+	legacy := ""
+	for _, block := range value.Array() {
+		switch block.Get("type").String() {
+		case "input_text":
+			if legacy != "" {
+				parts, legacy = append(parts, legacy), ""
+			}
+			if text := block.Get("text"); text.Type == gjson.String {
+				parts = append(parts, text.String())
+			}
+		case "output_text", "text":
+			legacy += block.Get("text").String()
+		case "refusal":
+			if refusal := block.Get("refusal").String(); refusal != "" {
+				legacy += "[refusal: " + refusal + "]"
+			}
+		}
+	}
+	if legacy != "" {
+		parts = append(parts, legacy)
+	}
+	return parts
 }
 
 // staleToolResult is the stale-tool-result user note for a result answering
-// no call: its text parts (functionOutputContent's), nil when none has text.
-// The server names no tool for it, except "computer" for a screenshot, which
-// has no text.
+// no call: its non-blank text parts, nil when none. The server names no tool
+// for it, except "computer" for a screenshot, which has no text.
 func staleToolResult(output gjson.Result, id string) json.RawMessage {
 	if toolOutputKind(output.Get("type").String()) == "computer" {
 		return nil
 	}
-	var parts []string
-	value := output.Get("output")
-	switch {
-	case value.Type == gjson.String:
-		parts = []string{value.String()}
-	case value.IsArray():
-		legacy := ""
-		for _, block := range value.Array() {
-			switch block.Get("type").String() {
-			case "input_text":
-				if legacy != "" {
-					parts, legacy = append(parts, legacy), ""
-				}
-				if text := block.Get("text"); text.Type == gjson.String {
-					parts = append(parts, text.String())
-				}
-			case "output_text", "text":
-				legacy += block.Get("text").String()
-			case "refusal":
-				if refusal := block.Get("refusal").String(); refusal != "" {
-					legacy += "[refusal: " + refusal + "]"
-				}
-			}
-		}
-		if legacy != "" {
-			parts = append(parts, legacy)
-		}
-	}
 	var text []string
-	for _, part := range parts {
+	for _, part := range functionOutputTexts(output.Get("output")) {
 		if strings.TrimSpace(part) != "" {
 			text = append(text, part)
 		}
@@ -372,71 +669,6 @@ func staleToolResult(output gjson.Result, id string) json.RawMessage {
 			jsjson.Field{Name: "text", Value: jsjson.Marshal(fmt.Sprintf("<stale-tool-result tool=\"\" id=\"%s\">\n%s\n</stale-tool-result>", id, strings.Join(text, "\n")))},
 		)})},
 	)
-}
-
-// reconstructComputerItems is the Responses server's computer history (a
-// computer toolCall and its screenshot toolResult) as
-// convertResponsesAssistantMessage and appendResponsesToolResultMessages
-// encode it. A model with native computer use takes a completed
-// computer_call whose actions are always a list, and a computer_call_output
-// answering one; a model without it takes notes carrying only the actions or
-// the screenshot.
-func reconstructComputerItems(items []json.RawMessage, computerUse bool) []json.RawMessage {
-	out := make([]json.RawMessage, 0, len(items))
-	calls := map[string]bool{}
-	for _, item := range items {
-		parsed := gjson.ParseBytes(item)
-		id := parsed.Get("call_id").String()
-		switch parsed.Get("type").String() {
-		case "computer_call":
-			actions := json.RawMessage("[]")
-			if list := parsed.Get("actions"); list.IsArray() && len(list.Array()) > 0 {
-				actions = jsjson.Normalize([]byte(list.Raw))
-			} else if action := parsed.Get("action"); jsTruthy(action) {
-				actions = jsjson.Marshal([]json.RawMessage{jsjson.Normalize([]byte(action.Raw))})
-			}
-			if !computerUse {
-				out = append(out, assistantNote(fmt.Sprintf("[Previous computer call; call_id=%s]: %s", id, actions)))
-				continue
-			}
-			calls[id] = true
-			fields := []jsjson.Field{{Name: "type", Value: jsjson.Marshal("computer_call")}}
-			if itemID := parsed.Get("id"); itemID.Exists() {
-				fields = append(fields, jsjson.Field{Name: "id", Value: jsjson.Normalize([]byte(itemID.Raw))})
-			}
-			fields = append(fields, jsjson.Field{Name: "call_id", Value: jsjson.Marshal(id)}, jsjson.Field{Name: "actions", Value: actions})
-			if checks := parsed.Get("pending_safety_checks"); checks.Exists() {
-				fields = append(fields, jsjson.Field{Name: "pending_safety_checks", Value: jsjson.Normalize([]byte(checks.Raw))})
-			}
-			out = append(out, jsjson.Object(append(fields, jsjson.Field{Name: "status", Value: jsjson.Marshal("completed")})...))
-		case "computer_call_output":
-			output := parsed.Get("output")
-			if !computerUse {
-				screenshot := ""
-				if output.Exists() {
-					screenshot = string(jsjson.Normalize([]byte(output.Raw)))
-				}
-				out = append(out, assistantNote(fmt.Sprintf("[Previous computer result; call_id=%s]: %s", id, screenshot)))
-				continue
-			}
-			if !calls[id] {
-				out = append(out, item)
-				continue
-			}
-			fields := []jsjson.Field{{Name: "type", Value: jsjson.Marshal("computer_call_output")}, {Name: "call_id", Value: jsjson.Marshal(id)}}
-			if output.Exists() {
-				fields = append(fields, jsjson.Field{Name: "output", Value: jsjson.Normalize([]byte(output.Raw))})
-			}
-			checks := json.RawMessage("[]")
-			if acknowledged := parsed.Get("acknowledged_safety_checks"); acknowledged.Exists() && acknowledged.Type != gjson.Null {
-				checks = jsjson.Normalize([]byte(acknowledged.Raw))
-			}
-			out = append(out, jsjson.Object(append(fields, jsjson.Field{Name: "acknowledged_safety_checks", Value: checks})...))
-		default:
-			out = append(out, item)
-		}
-	}
-	return out
 }
 
 // jsTruthy is JavaScript truthiness for a JSON value.

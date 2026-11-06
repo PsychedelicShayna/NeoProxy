@@ -453,6 +453,8 @@ func (s *neoPiResponsesStream) translate(event []byte) (chunks [][]byte, complet
 			event = normalized
 		}
 	}
+	// NeoPi re-encodes every computer call in its own shape.
+	event = openaiwire.NormalizeComputerCallEvent(event)
 	bridgeErr := statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage}
 	var lines [][]byte
 	var failed bool
