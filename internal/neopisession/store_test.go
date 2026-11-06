@@ -2,6 +2,46 @@ package neopisession
 
 import "testing"
 
+// lockProbe is a record whose account reset reports whether the store was
+// locked while it ran.
+type lockProbe struct {
+	store         *Store
+	unlockedReset bool
+}
+
+func (p *lockProbe) Close() {}
+
+func (p *lockProbe) ResetAccount() {
+	if p.store.mu.TryLock() {
+		p.unlockedReset = true
+		p.store.mu.Unlock()
+	}
+}
+
+// An account change resets the retained records with the store locked, both
+// on acquire and on an in-request credential switch: a concurrent claim for
+// the new account cannot reach the old account's state before it is gone,
+// nor skip the reset because the session's account already matches.
+func TestStoreResetsAccountStateUnderTheStoreLock(t *testing.T) {
+	store := NewStore(MaxSessions)
+	probe := &lockProbe{store: store}
+	request := Request{Provider: "openai", Model: "gpt-5.5", ClientKey: "conv", Account: "a"}
+	lease := store.Acquire(request)
+	lease.States.Get("provider", func() Record { return probe })
+	lease.Release()
+
+	request.Account = "b"
+	lease = store.Acquire(request)
+	if probe.unlockedReset {
+		t.Fatal("acquire reset the account state after releasing the store lock")
+	}
+	lease.UpdateAccount("c")
+	lease.Release()
+	if probe.unlockedReset {
+		t.Fatal("an in-request account switch reset the state without the store lock")
+	}
+}
+
 // record counts what the store does to one provider record.
 type record struct{ closed, resets int }
 
