@@ -234,6 +234,18 @@ const scenarios: Scenario[] = [
 		"computer-reply-single-action",
 		responsesTurn(r1, [respond("resp_1", { id: "cu_9", type: "computer_call", call_id: "call_c9", action: { type: "click", button: "left", x: 1, y: 2 }, status: "completed" })], { tools: [computerTool] }),
 	),
+	one(
+		"history-composite-ids-retargeted",
+		responsesTurn(
+			[...r1, call("fc_a", "call_A\nfc_1", "lookup", "{}"), { type: "function_call_output", call_id: "call_A\nfc_1", output: "one" }, call("fc_b", "call_A|fc_2", "lookup", "{}"), { type: "function_call_output", call_id: "call_A|fc_2", output: "two" }],
+			[hello(2)],
+			{ tools: [responsesLookup] },
+		),
+	),
+	one("history-invalid-call-id-retargeted", responsesTurn([...r1, call("fc_a", "call:legacy", "lookup", "{}"), { type: "function_call_output", call_id: "call:legacy", output: "one" }], [hello(2)], { tools: [responsesLookup] })),
+	one("history-blank-call-id-dropped", responsesTurn([...r1, call("fc_a", "   ", "lookup", "{}"), { type: "function_call_output", call_id: "   ", output: "one" }, { role: "user", content: [{ type: "input_text", text: "Next?" }] }], [hello(2)], { tools: [responsesLookup] })),
+	one("history-dotted-name-dropped", responsesTurn([...r1, call("fc_a", "call_d", "lookup.run", "{}"), { type: "function_call_output", call_id: "call_d", output: "one" }, { role: "user", content: [{ type: "input_text", text: "Next?" }] }], [hello(2)], { tools: [responsesLookup] })),
+	one("computer-plain-screenshot-answers-function", responsesTurn([...r1, toolCall, screenshot({ call_id: "call_1" }), { role: "user", content: [{ type: "input_text", text: "Next?" }] }], [hello(2)], { tools: [computerTool, responsesLookup] }, PLAIN)),
 	// Failures.
 	one("error-400", chatTurn(h1, [azureError(400, "Unsupported value: 'temperature'.", "unsupported_value", "temperature")])),
 	one("error-429-then-success", chatTurn(h1, [{ status: 429, body: JSON.stringify({ error: { message: "Rate limit reached.", code: "429" } }) }, hello(1)])),

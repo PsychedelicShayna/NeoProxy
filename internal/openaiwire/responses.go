@@ -268,10 +268,10 @@ func BuildResponses(model *registry.NeoPiModel, ctx Context, opts Options) json.
 	// replay reconstruction only when it also takes synthetic reasoning.
 	reasoningEnabled := resolveReasoningPolicy(model, opts, opts.ToolChoice, false).enabled
 	canReconstruct := !compat.FilterReasoningHistory || compat.AllowsSyntheticReasoningContentForToolCalls
-	input = buildInput(input, compat, ctx.ReconstructAssistantHistory, reasoningReplay{
+	input = buildInput(input, model, ctx.ReconstructAssistantHistory, reasoningReplay{
 		allTurns:  reasoningEnabled && compat.RequiresReasoningContentForAllAssistantTurns && canReconstruct,
 		toolCalls: reasoningEnabled && compat.RequiresReasoningContentForToolCalls && canReconstruct,
-	}, model.SupportsComputerUse)
+	})
 	var instructions string
 	if len(ctx.SystemPrompts) > 0 {
 		if model.Reasoning && compat.SupportsDeveloperRole {

@@ -3,6 +3,7 @@ package openaiwire
 import (
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 	"unicode/utf16"
@@ -31,9 +32,9 @@ type reasoningReplay struct {
 
 // buildInput replays native history, or reconstructs assistant text and
 // computer items at the Responses server boundary, before repairing orphan
-// tools and hoisting messages wedged inside tool batches. computerUse is the
-// model's native computer-use support.
-func buildInput(raw []json.RawMessage, compat *registry.NeoPiCompat, reconstructAssistantHistory bool, replay reasoningReplay, computerUse bool) []json.RawMessage {
+// tools and hoisting messages wedged inside tool batches.
+func buildInput(raw []json.RawMessage, model *registry.NeoPiModel, reconstructAssistantHistory bool, replay reasoningReplay) []json.RawMessage {
+	compat := model.Compat
 	if compat.FilterReasoningHistory {
 		filtered := raw[:0:0]
 		for _, item := range raw {
@@ -45,9 +46,9 @@ func buildInput(raw []json.RawMessage, compat *registry.NeoPiCompat, reconstruct
 	}
 	items := codexwire.SanitizeHistoryReplay(raw, compat.SupportsImageDetailOriginal)
 	if reconstructAssistantHistory {
-		items = reconstructGatewayHistory(items, computerUse)
+		items = reconstructGatewayHistory(items, model)
 	}
-	items = adaptReplayItems(items, computerUse)
+	items = adaptReplayItems(items, model.SupportsComputerUse)
 	items = ensureRequiredReasoningReplay(items, replay)
 	items = repairOrphanToolOutputs(items)
 	items = repairOrphanToolCalls(items)
@@ -358,11 +359,141 @@ func deduplicateGatewayCallIDs(items []json.RawMessage, components map[string]bo
 	return out
 }
 
+// gatewayToolCallName is the Responses targets' tool-call name policy
+// (tool-call-names.kdl: ascii charset, at most 128 characters).
+var gatewayToolCallName = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,128}$`)
+
+// gatewayCallName is the name the Responses server gives a call: computer
+// calls are named "computer".
+func gatewayCallName(item gjson.Result) gjson.Result {
+	if item.Get("type").String() == "computer_call" {
+		return gjson.Parse(`"computer"`)
+	}
+	return item.Get("name")
+}
+
+// dropMalformedGatewayCalls is sanitizeMalformedToolCalls: a call with a
+// blank id or a name the target cannot declare is dropped, with the result
+// that answers that occurrence (paired positionally per id within one
+// assistant-to-results window), and an assistant turn left with nothing.
+func dropMalformedGatewayCalls(items []json.RawMessage) []json.RawMessage {
+	malformed := func(item gjson.Result) bool {
+		name := gatewayCallName(item)
+		return strings.TrimSpace(item.Get("call_id").String()) == "" || name.Type != gjson.String || !gatewayToolCallName.MatchString(name.String())
+	}
+	found := false
+	for _, raw := range items {
+		if item := gjson.ParseBytes(raw); toolCallKind(item.Get("type").String()) != "" && malformed(item) {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return items
+	}
+	out := make([]json.RawMessage, 0, len(items))
+	queues := map[string][]bool{}
+	gatewayTurns(items, func(index int, item gjson.Result, class gatewayItem, opens bool) {
+		if opens || class == gatewayOther {
+			clear(queues)
+		}
+		id := item.Get("call_id").String()
+		switch class {
+		case gatewayAssistantPart:
+			if toolCallKind(item.Get("type").String()) != "" {
+				drop := malformed(item)
+				queues[id] = append(queues[id], drop)
+				if drop {
+					return
+				}
+			}
+		case gatewayResult:
+			if queue := queues[id]; len(queue) > 0 {
+				if queues[id] = queue[1:]; len(queues[id]) == 0 {
+					delete(queues, id)
+				}
+				if queue[0] {
+					return
+				}
+			}
+		}
+		out = append(out, items[index])
+	})
+	return out
+}
+
+// validToolCallID is isValidToolCallId.
+var validToolCallID = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
+
+// retargetCallID is normalizeResponsesToolCallIdForTransform for a call the
+// Responses server minted, replayed to another provider's target: a valid id
+// stays, any other becomes its sanitized call id and a hashed item id.
+func retargetCallID(id string) string {
+	if validToolCallID.MatchString(id) {
+		return id
+	}
+	callPart, itemPart := id, id
+	if sep := strings.IndexAny(id, "\n|"); sep > 0 {
+		callPart, itemPart = id[:sep], id[sep+1:]
+	}
+	item := "fc_" + codexwire.BunHash36(itemPart)
+	if len(item) > maxToolCallIDLength {
+		item = item[:maxToolCallIDLength]
+	}
+	return codexwire.SanitizeCallID(callPart) + "|" + item
+}
+
+// retargetGatewayCallIDs is transformMessages' first-pass id normalization
+// toward another provider's target: each call takes its retargeted id, and a
+// later result for it follows, matched by its exact id or, for a composite
+// result, by the call component of a Responses-family call.
+func retargetGatewayCallIDs(items []json.RawMessage) []json.RawMessage {
+	out := slices.Clone(items)
+	exact := map[string]string{}
+	byComponent := map[string]string{}
+	component := func(id string) string {
+		if pipe := strings.IndexByte(id, '|'); pipe > 0 {
+			return id[:pipe]
+		}
+		return id
+	}
+	for index, raw := range items {
+		kind := gjson.GetBytes(raw, "type").String()
+		id := callID(raw)
+		switch {
+		case toolCallKind(kind) != "":
+			normalized := retargetCallID(id)
+			if normalized != id {
+				exact[id] = normalized
+				out[index] = withCallID(raw, normalized)
+			}
+			byComponent[component(id)] = normalized
+		case toolOutputKind(kind) != "":
+			normalized, ok := exact[id]
+			if !ok && strings.Contains(id, "|") {
+				normalized = byComponent[component(id)]
+			}
+			if normalized != "" && normalized != id {
+				out[index] = withCallID(raw, normalized)
+			}
+		}
+	}
+	return out
+}
+
+// gatewayTurnProvider and gatewayTurnAPI are the identity the Responses
+// server stamps on every reconstructed assistant turn.
+const (
+	gatewayTurnProvider = "openai"
+	gatewayTurnAPI      = "openai-responses"
+)
+
 // reconstructGatewayHistory is the Responses server's history as the
 // provider receives it: parsed into assistant turns (assistant text
-// reconstructed as completed output_text), passed through
-// transformMessages' call-id deduplication and result pairing, and each call
-// and result encoded by its call's kind and the model's computer-use support.
+// reconstructed as completed output_text), passed through transformMessages
+// (malformed calls dropped, call ids normalized for another provider's
+// target, deduplicated, and results paired), and each call and result
+// encoded by its call's kind and the model's computer-use support.
 //
 // Pairing: a call whose result has not arrived when its turn ends (at the
 // next turn, a non-assistant message, or the end of input) takes the
@@ -370,7 +501,12 @@ func deduplicateGatewayCallIDs(items []json.RawMessage, components map[string]bo
 // result answering no call becomes a stale-tool-result user note, or nothing
 // when a call still awaits its result or the note would be empty; a result
 // outside its call's window is dropped where it stands.
-func reconstructGatewayHistory(items []json.RawMessage, computerUse bool) []json.RawMessage {
+func reconstructGatewayHistory(items []json.RawMessage, model *registry.NeoPiModel) []json.RawMessage {
+	computerUse := model.SupportsComputerUse
+	items = dropMalformedGatewayCalls(items)
+	if model.Provider != gatewayTurnProvider || model.API != gatewayTurnAPI {
+		items = retargetGatewayCallIDs(items)
+	}
 	components := gatewayCallComponents(items)
 	items = deduplicateGatewayCallIDs(items, components)
 	type call struct {
@@ -546,12 +682,13 @@ func encodeGatewayCall(kind string, call gjson.Result, raw json.RawMessage, comp
 }
 
 // encodeGatewayResult is appendResponsesToolResultMessages for a result
-// answering a call of callKind: a screenshot answering a computer call
-// natively (or as a note without computer use); any other result of a
-// computer call as the failed-before-a-screenshot note (or an orphan note
-// without computer use); a screenshot answering a function call as an empty
-// function output. A zero result is transformMessages' synthetic "No result
-// provided" for the call syntheticID.
+// answering a call of callKind: without computer use any screenshot becomes
+// a note carrying it, whatever call it answers; with it, a screenshot
+// answering a computer call goes natively and one answering a function call
+// as an empty function output; any other result of a computer call is the
+// failed-before-a-screenshot note (an orphan note without computer use). A
+// zero result is transformMessages' synthetic "No result provided" for the
+// call syntheticID.
 func encodeGatewayResult(callKind string, result gjson.Result, syntheticID string, computerUse bool) json.RawMessage {
 	id := syntheticID
 	screenshot := false
@@ -561,15 +698,14 @@ func encodeGatewayResult(callKind string, result gjson.Result, syntheticID strin
 	}
 	id = responsesCallID(id)
 	switch {
+	case screenshot && !computerUse:
+		text := ""
+		if output := result.Get("output"); output.Exists() {
+			text = string(jsjson.Normalize([]byte(output.Raw)))
+		}
+		return assistantNote(fmt.Sprintf("[Previous computer result; call_id=%s]: %s", id, text))
 	case callKind == "computer" && screenshot:
 		output := result.Get("output")
-		if !computerUse {
-			text := ""
-			if output.Exists() {
-				text = string(jsjson.Normalize([]byte(output.Raw)))
-			}
-			return assistantNote(fmt.Sprintf("[Previous computer result; call_id=%s]: %s", id, text))
-		}
 		fields := []jsjson.Field{{Name: "type", Value: jsjson.Marshal("computer_call_output")}, {Name: "call_id", Value: jsjson.Marshal(id)}}
 		if output.Exists() {
 			fields = append(fields, jsjson.Field{Name: "output", Value: jsjson.Normalize([]byte(output.Raw))})

@@ -98,7 +98,7 @@ func azureEndpointModel(model *registry.NeoPiModel, baseURL string) *registry.Ne
 func BuildAzureResponses(model *registry.NeoPiModel, ctx Context, opts Options, deployment string) json.RawMessage {
 	compat := model.Compat
 	input := omitUnsupportedImages(ctx.Input, model, ctx.NativeUserHistory)
-	input = buildInput(input, compat, ctx.ReconstructAssistantHistory, reasoningReplay{}, model.SupportsComputerUse)
+	input = buildInput(input, model, ctx.ReconstructAssistantHistory, reasoningReplay{})
 	if len(ctx.SystemPrompts) > 0 {
 		role := "system"
 		if model.Reasoning && compat.SupportsDeveloperRole {
