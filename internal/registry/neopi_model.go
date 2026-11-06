@@ -59,6 +59,13 @@ type NeoPiModel struct {
 	// RequiresToolResultImageHoisting is model.requiresToolResultImageHoisting:
 	// tool-result images move into sibling user content blocks.
 	RequiresToolResultImageHoisting bool `json:"requiresToolResultImageHoisting,omitempty"`
+	// SupportsComputerUse is model.supportsComputerUse: the row takes the
+	// native GA `computer` tool and replays computer calls natively.
+	SupportsComputerUse bool `json:"supportsComputerUse,omitempty"`
+	// SupportsComputerUseConfig is model.supportsComputerUseConfig, the
+	// authored setting; nil leaves SupportsComputerUse inferred, which an
+	// Azure endpoint outside Azure OpenAI hosts withdraws.
+	SupportsComputerUseConfig *bool `json:"supportsComputerUseConfig,omitempty"`
 }
 
 // NeoPiBedrockCompat is the resolved compat NeoPi's Bedrock Converse provider
@@ -329,6 +336,7 @@ type NeoPiCompat struct {
 	SupportsImageDetailOriginal                  bool              `json:"supportsImageDetailOriginal"`
 	SupportsSamplingParams                       bool              `json:"supportsSamplingParams"`
 	SupportsPenaltyAndStopParams                 bool              `json:"supportsPenaltyAndStopParams"`
+	UnsupportedSamplingParams                    []string          `json:"unsupportedSamplingParams,omitempty"`
 	SupportsToolChoice                           bool              `json:"supportsToolChoice"`
 	SupportsForcedToolChoice                     bool              `json:"supportsForcedToolChoice"`
 	SupportsNamedToolChoice                      bool              `json:"supportsNamedToolChoice"`
@@ -365,6 +373,7 @@ func (m *NeoPiModel) Clone() *NeoPiModel {
 	if m.Compat != nil {
 		compat := *m.Compat
 		compat.ReasoningEffortMap = maps.Clone(m.Compat.ReasoningEffortMap)
+		compat.UnsupportedSamplingParams = slices.Clone(m.Compat.UnsupportedSamplingParams)
 		for _, timeout := range []**int{&compat.StreamIdleTimeoutMs, &compat.StreamFirstEventTimeoutMs} {
 			if *timeout != nil {
 				value := **timeout
@@ -410,6 +419,10 @@ func (m *NeoPiModel) Clone() *NeoPiModel {
 		out.BedrockCompat = &compat
 	}
 	out.CompatConfig = maps.Clone(m.CompatConfig)
+	if m.SupportsComputerUseConfig != nil {
+		explicit := *m.SupportsComputerUseConfig
+		out.SupportsComputerUseConfig = &explicit
+	}
 	return &out
 }
 

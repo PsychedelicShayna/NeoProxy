@@ -55,11 +55,12 @@ func neoPiResponsesUsage(event []byte) (usage.Detail, bool) {
 }
 
 // restoreResponsesSourceFields puts back the request fields NeoPi's stream
-// options carry and the Codex-shaped translation drops: sampling, the output
-// limit and an explicit reasoning summary (including null).
+// options carry and the Codex-shaped translation drops: sampling, the
+// presence penalty, the output limit and an explicit reasoning summary
+// (including null).
 func restoreResponsesSourceFields(source, body []byte) []byte {
 	root := gjson.ParseBytes(source)
-	for _, path := range []string{"temperature", "top_p", "max_output_tokens"} {
+	for _, path := range []string{"temperature", "top_p", "presence_penalty", "max_output_tokens"} {
 		if value := root.Get(path); value.Type == gjson.Number && !gjson.GetBytes(body, path).Exists() {
 			if next, err := sjson.SetRawBytes(body, path, []byte(value.Raw)); err == nil {
 				body = next
@@ -170,6 +171,9 @@ func restoreChatSourceIntent(source []byte, resolvedModel string, conversation *
 	}
 	if value := number("top_p"); value != nil {
 		options.TopP = value
+	}
+	if value := number("presence_penalty"); value != nil {
+		options.PresencePenalty = value
 	}
 	if value := number("max_completion_tokens", "max_tokens"); value != nil {
 		options.MaxTokens = value

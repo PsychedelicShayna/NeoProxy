@@ -74,7 +74,7 @@ func TestReconstructedAssistantTextMatchesServerOutputTextOf(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			items := buildInput([]json.RawMessage{json.RawMessage(tc.raw)}, &registry.NeoPiCompat{}, true, reasoningReplay{})
+			items := buildInput([]json.RawMessage{json.RawMessage(tc.raw)}, &registry.NeoPiCompat{}, true, reasoningReplay{}, false)
 			got, err := json.Marshal(items)
 			if err != nil {
 				t.Fatal(err)
@@ -94,7 +94,7 @@ func TestReconstructedAssistantHistoryDoesNotMarkNativeToolsOrRepairNotesComplet
 		json.RawMessage(`{"type":"function_call_output","call_id":"call_1","output":"ok"}`),
 		json.RawMessage(`{"type":"function_call_output","call_id":"orphan","output":"lost"}`),
 		json.RawMessage(`{"type":"message","role":"user","content":"continue"}`),
-	}, &registry.NeoPiCompat{}, true, reasoningReplay{})
+	}, &registry.NeoPiCompat{}, true, reasoningReplay{}, false)
 	if len(items) != 6 {
 		t.Fatalf("got %d items, want 6: %s", len(items), items)
 	}
@@ -109,7 +109,9 @@ func TestReconstructedAssistantHistoryDoesNotMarkNativeToolsOrRepairNotesComplet
 			t.Fatalf("non-reconstructed item received status: %s", items[index])
 		}
 	}
-	if note := gjson.GetBytes(items[4], "content").String(); note != "[Orphan tool result; call_id=orphan]: lost" {
-		t.Fatalf("orphan repair changed: %s", items[4])
+	// transformMessages turns a result answering no call into a stale-tool-result user note.
+	if note := gjson.GetBytes(items[4], "content.0.text").String(); gjson.GetBytes(items[4], "role").String() != "user" ||
+		note != "<stale-tool-result tool=\"\" id=\"orphan\">\nlost\n</stale-tool-result>" {
+		t.Fatalf("orphan result changed: %s", items[4])
 	}
 }

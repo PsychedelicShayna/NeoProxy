@@ -5317,6 +5317,7 @@
           "supportsToolChoice": true,
           "usesOpenAIToolCallIdLimit": true
         },
+        "supportsComputerUse": true,
         "cost": {
           "input": 2.5,
           "output": 15,
@@ -5411,6 +5412,7 @@
           "supportsToolChoice": true,
           "usesOpenAIToolCallIdLimit": true
         },
+        "supportsComputerUse": true,
         "cost": {
           "input": 0.75,
           "output": 4.5,
@@ -5505,6 +5507,7 @@
           "supportsToolChoice": true,
           "usesOpenAIToolCallIdLimit": true
         },
+        "supportsComputerUse": true,
         "cost": {
           "input": 0.2,
           "output": 1.25,
@@ -5599,6 +5602,7 @@
           "supportsToolChoice": true,
           "usesOpenAIToolCallIdLimit": true
         },
+        "supportsComputerUse": true,
         "cost": {
           "input": 30,
           "output": 180,
@@ -5693,6 +5697,7 @@
           "supportsToolChoice": true,
           "usesOpenAIToolCallIdLimit": true
         },
+        "supportsComputerUse": true,
         "cost": {
           "input": 5,
           "output": 30,
@@ -5787,6 +5792,7 @@
           "supportsToolChoice": true,
           "usesOpenAIToolCallIdLimit": true
         },
+        "supportsComputerUse": true,
         "cost": {
           "input": 30,
           "output": 180,
@@ -5883,6 +5889,7 @@
           "usesOpenAIToolCallIdLimit": true,
           "promptCacheBreakpointTtl": "30m"
         },
+        "supportsComputerUse": true,
         "cost": {
           "input": 4,
           "output": 20,
@@ -5979,6 +5986,7 @@
           "usesOpenAIToolCallIdLimit": true,
           "promptCacheBreakpointTtl": "30m"
         },
+        "supportsComputerUse": true,
         "cost": {
           "input": 12.5,
           "output": 75,
@@ -6075,6 +6083,7 @@
           "usesOpenAIToolCallIdLimit": true,
           "promptCacheBreakpointTtl": "30m"
         },
+        "supportsComputerUse": true,
         "cost": {
           "input": 0.2,
           "output": 1.2,
@@ -6171,6 +6180,7 @@
           "usesOpenAIToolCallIdLimit": true,
           "promptCacheBreakpointTtl": "30m"
         },
+        "supportsComputerUse": true,
         "cost": {
           "input": 0.2,
           "output": 1.2,
@@ -6267,6 +6277,7 @@
           "usesOpenAIToolCallIdLimit": true,
           "promptCacheBreakpointTtl": "30m"
         },
+        "supportsComputerUse": true,
         "cost": {
           "input": 4,
           "output": 20,
@@ -6363,6 +6374,7 @@
           "usesOpenAIToolCallIdLimit": true,
           "promptCacheBreakpointTtl": "30m"
         },
+        "supportsComputerUse": true,
         "cost": {
           "input": 4,
           "output": 20,
@@ -6459,6 +6471,7 @@
           "usesOpenAIToolCallIdLimit": true,
           "promptCacheBreakpointTtl": "30m"
         },
+        "supportsComputerUse": true,
         "cost": {
           "input": 2,
           "output": 12,
@@ -6555,6 +6568,7 @@
           "usesOpenAIToolCallIdLimit": true,
           "promptCacheBreakpointTtl": "30m"
         },
+        "supportsComputerUse": true,
         "cost": {
           "input": 2,
           "output": 12,
@@ -6651,6 +6665,7 @@
           "usesOpenAIToolCallIdLimit": true,
           "promptCacheBreakpointTtl": "30m"
         },
+        "supportsComputerUse": true,
         "cost": {
           "input": 10,
           "output": 50,
@@ -6747,6 +6762,7 @@
           "usesOpenAIToolCallIdLimit": true,
           "promptCacheBreakpointTtl": "30m"
         },
+        "supportsComputerUse": true,
         "cost": {
           "input": 0.1,
           "output": 0.5,
@@ -6843,6 +6859,7 @@
           "usesOpenAIToolCallIdLimit": true,
           "promptCacheBreakpointTtl": "30m"
         },
+        "supportsComputerUse": true,
         "cost": {
           "input": 2,
           "output": 10,
@@ -6939,6 +6956,7 @@
           "usesOpenAIToolCallIdLimit": true,
           "promptCacheBreakpointTtl": "30m"
         },
+        "supportsComputerUse": true,
         "cost": {
           "input": 2,
           "output": 10,
@@ -7035,6 +7053,7 @@
           "usesOpenAIToolCallIdLimit": true,
           "promptCacheBreakpointTtl": "30m"
         },
+        "supportsComputerUse": true,
         "cost": {
           "input": 1,
           "output": 5,
@@ -7131,6 +7150,7 @@
           "usesOpenAIToolCallIdLimit": true,
           "promptCacheBreakpointTtl": "30m"
         },
+        "supportsComputerUse": true,
         "cost": {
           "input": 4,
           "output": 20,
@@ -7227,6 +7247,7 @@
           "usesOpenAIToolCallIdLimit": true,
           "promptCacheBreakpointTtl": "30m"
         },
+        "supportsComputerUse": true,
         "cost": {
           "input": 12.5,
           "output": 75,
@@ -10635,6 +10656,7 @@
           "supportsToolChoice": true,
           "usesOpenAIToolCallIdLimit": false
         },
+        "supportsComputerUse": true,
         "cost": {
           "input": 2.5,
           "output": 15,
@@ -10723,6 +10745,7 @@
           "supportsToolChoice": true,
           "usesOpenAIToolCallIdLimit": false
         },
+        "supportsComputerUse": true,
         "cost": {
           "input": 0.75,
           "output": 4.5,
@@ -10811,6 +10834,7 @@
           "supportsToolChoice": true,
           "usesOpenAIToolCallIdLimit": false
         },
+        "supportsComputerUse": true,
         "cost": {
           "input": 0.2,
           "output": 1.25,
@@ -10899,6 +10923,7 @@
           "supportsToolChoice": true,
           "usesOpenAIToolCallIdLimit": false
         },
+        "supportsComputerUse": true,
         "cost": {
           "input": 30,
           "output": 180,
@@ -10987,6 +11012,7 @@
           "supportsToolChoice": true,
           "usesOpenAIToolCallIdLimit": false
         },
+        "supportsComputerUse": true,
         "cost": {
           "input": 5,
           "output": 30,
@@ -11076,6 +11102,7 @@
           "supportsToolChoice": true,
           "usesOpenAIToolCallIdLimit": false
         },
+        "supportsComputerUse": true,
         "cost": {
           "input": 0.2,
           "output": 1.2,
@@ -11165,6 +11192,7 @@
           "supportsToolChoice": true,
           "usesOpenAIToolCallIdLimit": false
         },
+        "supportsComputerUse": true,
         "cost": {
           "input": 4,
           "output": 20,
@@ -11254,6 +11282,7 @@
           "supportsToolChoice": true,
           "usesOpenAIToolCallIdLimit": false
         },
+        "supportsComputerUse": true,
         "cost": {
           "input": 2,
           "output": 12,
@@ -11343,6 +11372,7 @@
           "supportsToolChoice": true,
           "usesOpenAIToolCallIdLimit": false
         },
+        "supportsComputerUse": true,
         "cost": {
           "input": 10,
           "output": 50,
@@ -11432,6 +11462,7 @@
           "supportsToolChoice": true,
           "usesOpenAIToolCallIdLimit": false
         },
+        "supportsComputerUse": true,
         "cost": {
           "input": 0.1,
           "output": 0.5,
@@ -11521,6 +11552,7 @@
           "supportsToolChoice": true,
           "usesOpenAIToolCallIdLimit": false
         },
+        "supportsComputerUse": true,
         "cost": {
           "input": 2,
           "output": 10,
@@ -11610,6 +11642,7 @@
           "supportsToolChoice": true,
           "usesOpenAIToolCallIdLimit": false
         },
+        "supportsComputerUse": true,
         "cost": {
           "input": 2,
           "output": 10,
@@ -11699,6 +11732,7 @@
           "supportsToolChoice": true,
           "usesOpenAIToolCallIdLimit": false
         },
+        "supportsComputerUse": true,
         "cost": {
           "input": 1,
           "output": 5,

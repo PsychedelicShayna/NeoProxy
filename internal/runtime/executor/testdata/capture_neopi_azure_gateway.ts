@@ -75,7 +75,10 @@ const respond = (id: string, ...items: any[]): Reply => {
 				{ type: "response.reasoning_summary_text.delta", item_id: item.id, output_index: index, summary_index: 0, delta: item.summary[0].text },
 				{ type: "response.reasoning_summary_text.done", item_id: item.id, output_index: index, summary_index: 0, text: item.summary[0].text },
 			);
+		} else if (item.type === "computer_call") {
+			events.push({ type: "response.output_item.added", output_index: index, item: { ...item, status: "in_progress" } });
 		}
+		// Every item closes with its done event.
 		events.push({ type: "response.output_item.done", output_index: index, item });
 	});
 	events.push({ type: "response.completed", response: { id, status: "completed", output: items, usage: { input_tokens: 12, output_tokens: 4, total_tokens: 16 } } });
@@ -102,8 +105,26 @@ const responsesTurn = (input: any[], replies: Reply[], extra: Record<string, unk
 const lookup = { type: "function", function: { name: "lookup", description: "Look a thing up.", parameters: { type: "object", properties: { query: { type: "string" } }, required: ["query"] } } };
 const responsesLookup = { type: "function", name: "lookup", description: "Look a thing up.", parameters: { type: "object", properties: { query: { type: "string" } }, required: ["query"] } };
 const image = "data:image/png;base64,iVBORw0KGgo=";
+const computerTool = { type: "computer" };
+// The gateway's schema requires pending_safety_checks on every computer call.
+const computerCall = (actions: Record<string, unknown>) => ({ id: "cu_1", type: "computer_call", call_id: "call_c1", pending_safety_checks: [], ...actions, status: "completed" });
+const screenshot = (extra: Record<string, unknown> = {}) => ({ id: "cuo_1", type: "computer_call_output", call_id: "call_c1", output: { type: "computer_screenshot", image_url: image }, status: "completed", ...extra });
+const clickAction = { action: { type: "click", button: "left", x: 10, y: 20 } };
+const pendingCheck = { pending_safety_checks: [{ id: "sc_1", code: "malicious_instructions", message: "Check the page." }] };
 const toolCall = call("fc_1", "call_1", "lookup", '{"query":"x"}');
 const r1 = [{ role: "user", content: [{ type: "input_text", text: "First question?" }] }];
+const computerHistory = [
+	...r1,
+	computerCall({ ...clickAction, ...pendingCheck }),
+	screenshot({ acknowledged_safety_checks: [{ id: "sc_1", code: "malicious_instructions", message: "Check the page." }] }),
+	{ role: "user", content: [{ type: "input_text", text: "Next?" }] },
+];
+const computerHistoryActions = [
+	...r1,
+	computerCall({ actions: [{ type: "screenshot" }, { type: "type", text: "hi" }] }),
+	screenshot(),
+	{ role: "user", content: [{ type: "input_text", text: "Next?" }] },
+];
 const h1 = [system, user("First question?")];
 const chatToolHistory = [
 	...h1,
@@ -126,6 +147,8 @@ const scenarios: Scenario[] = [
 	one("chat-reasoning-system-developer", chatTurn(h1, [hello(1)])),
 	one("chat-plain-system-sampling", chatTurn(h1, [hello(1)], { temperature: 0.2, top_p: 0.9, max_tokens: 99 }, PLAIN)),
 	one("chat-reasoning-sampling-dropped", chatTurn(h1, [hello(1)], { temperature: 0.2, top_p: 0.9, max_completion_tokens: 900000 })),
+	one("chat-plain-penalties", chatTurn(h1, [hello(1)], { presence_penalty: 1, frequency_penalty: 0.5 }, PLAIN)),
+	one("chat-reasoning-penalties-dropped", chatTurn(h1, [hello(1)], { presence_penalty: 1, frequency_penalty: 0.5 })),
 	one("chat-effort-minimal", chatTurn(h1, [hello(1)], { reasoning_effort: "minimal" })),
 	one("chat-effort-high", chatTurn(h1, [hello(1)], { reasoning_effort: "high" })),
 	one("chat-effort-xhigh", chatTurn(h1, [hello(1)], { reasoning_effort: "xhigh" })),
@@ -149,6 +172,7 @@ const scenarios: Scenario[] = [
 	// Responses route body shaping.
 	one("responses-instructions", responsesTurn(r1, [hello(1)], { instructions: "You are terse." })),
 	one("responses-plain-instructions", responsesTurn(r1, [hello(1)], { instructions: "You are terse.", temperature: 0.3 }, PLAIN)),
+	one("responses-plain-penalties", responsesTurn(r1, [hello(1)], { presence_penalty: 0.5, frequency_penalty: 0.3 }, PLAIN)),
 	one("responses-store-previous-dropped", responsesTurn(r1, [hello(1)], { store: true, previous_response_id: "resp_client", prompt_cache_key: "conv-RS" })),
 	one("responses-summary-none", responsesTurn(r1, [hello(1)], { reasoning: { effort: "high", summary: "none" } })),
 	one("responses-summary-detailed", responsesTurn(r1, [hello(1)], { reasoning: { effort: "medium", summary: "detailed" } })),
@@ -168,6 +192,28 @@ const scenarios: Scenario[] = [
 	one("responses-developer-message", responsesTurn([{ role: "developer", content: "Be brief." }, ...r1], [hello(1)])),
 	one("responses-image-original", responsesTurn([{ role: "user", content: [{ type: "input_text", text: "Describe." }, { type: "input_image", detail: "original", image_url: image }] }], [hello(1)])),
 	one("responses-tools-strict-true", responsesTurn(r1, [respond("resp_1", toolCall)], { tools: [{ ...responsesLookup, strict: true }], tool_choice: "required" })),
+	one("responses-hosted-tool-choice-auto", responsesTurn(r1, [hello(1)], { tools: [responsesLookup, { type: "web_search_preview" }], tool_choice: { type: "web_search_preview" } })),
+	one("responses-tool-empty-parameters", responsesTurn(r1, [hello(1)], { tools: [{ type: "function", name: "ping", description: "Ping.", parameters: {} }] })),
+	// Computer use: native on an Azure OpenAI host for gpt-5.4+, else the
+	// gateway's computer tool becomes a plain `computer` function.
+	one("computer-native-tool-choice", responsesTurn(r1, [respond("resp_1", computerCall({ actions: [{ type: "screenshot" }] }))], { tools: [computerTool, responsesLookup], tool_choice: { type: "computer" } })),
+	one("computer-native-function-choice", responsesTurn(r1, [hello(1)], { tools: [computerTool], tool_choice: { type: "function", name: "computer" } })),
+	one("computer-plain-model-function", responsesTurn(r1, [hello(1)], { tools: [computerTool, responsesLookup], tool_choice: { type: "computer" } }, PLAIN)),
+	one("computer-choice-without-tool", responsesTurn(r1, [hello(1)], { tools: [responsesLookup], tool_choice: { type: "computer" } })),
+	one("computer-foreign-endpoint-function", responsesTurn(r1, [hello(1)], { tools: [computerTool], tool_choice: { type: "computer" } }), { AZURE_OPENAI_BASE_URL: "https://gateway.example.com/openai/v1" }),
+	one("computer-native-history", responsesTurn(computerHistory, [hello(2)], { tools: [computerTool] })),
+	one("computer-native-history-actions", responsesTurn(computerHistoryActions, [hello(2)], { tools: [computerTool] })),
+	one("computer-plain-history", responsesTurn(computerHistory, [hello(2)], { tools: [computerTool] }, PLAIN)),
+	one("computer-plain-history-actions", responsesTurn(computerHistoryActions, [hello(2)], {}, PLAIN)),
+	one("computer-native-orphan-output", responsesTurn([...r1, screenshot(), { role: "user", content: [{ type: "input_text", text: "Next?" }] }], [hello(2)], { tools: [computerTool] })),
+	one("computer-native-interrupted-call", responsesTurn([...r1, computerCall(clickAction), { role: "user", content: [{ type: "input_text", text: "Next?" }] }], [hello(2)], { tools: [computerTool] })),
+	one("computer-plain-interrupted-call", responsesTurn([...r1, computerCall(clickAction), { role: "user", content: [{ type: "input_text", text: "Next?" }] }], [hello(2)], { tools: [computerTool] }, PLAIN)),
+	one(
+		"computer-native-interrupted-mid-turn",
+		responsesTurn([...r1, computerCall(clickAction), toolCall, { type: "function_call_output", call_id: "call_1", output: "found" }, { role: "user", content: [{ type: "input_text", text: "Next?" }] }], [hello(2)], { tools: [computerTool, responsesLookup] }),
+	),
+	one("function-interrupted-call", responsesTurn([...r1, toolCall, { role: "user", content: [{ type: "input_text", text: "Next?" }] }], [hello(2)], { tools: [responsesLookup] })),
+	one("function-orphan-output", responsesTurn([...r1, { type: "function_call_output", call_id: "call_9", output: "lost" }, { role: "user", content: [{ type: "input_text", text: "Next?" }] }], [hello(2)], { tools: [responsesLookup] })),
 	// Failures.
 	one("error-400", chatTurn(h1, [azureError(400, "Unsupported value: 'temperature'.", "unsupported_value", "temperature")])),
 	one("error-429-then-success", chatTurn(h1, [{ status: 429, body: JSON.stringify({ error: { message: "Rate limit reached.", code: "429" } }) }, hello(1)])),
@@ -175,6 +221,10 @@ const scenarios: Scenario[] = [
 	one(
 		"error-effort-fallback",
 		chatTurn(h1, [azureError(400, "Unsupported value: 'xhigh' is not supported with this model. Supported values are: 'low', 'medium', and 'high'.", "unsupported_value", "reasoning.effort"), hello(1)], { reasoning_effort: "xhigh" }),
+	),
+	one(
+		"error-effort-fallback-string-envelope",
+		chatTurn(h1, [{ status: 400, body: JSON.stringify({ error: 'Invalid reasoning.effort "xhigh"; try "high".' }) }, hello(1)], { reasoning_effort: "xhigh" }),
 	),
 ];
 

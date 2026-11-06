@@ -121,7 +121,7 @@ type openAIClientTurn struct {
 	Text string
 }
 
-func runOpenAITurn(t *testing.T, exec *NeoPiResponsesExecutor, auth *cliproxyauth.Auth, route, body string, info *registry.ModelInfo) openAIClientTurn {
+func runOpenAITurn(ctx context.Context, t *testing.T, exec *NeoPiResponsesExecutor, auth *cliproxyauth.Auth, route, body string, info *registry.ModelInfo) openAIClientTurn {
 	t.Helper()
 	format := sdktranslator.FormatOpenAI
 	if route == "responses" {
@@ -132,14 +132,14 @@ func runOpenAITurn(t *testing.T, exec *NeoPiResponsesExecutor, auth *cliproxyaut
 	stream := gjson.Get(body, "stream").Bool()
 	opts := cliproxyexecutor.Options{SourceFormat: format, Stream: stream, OriginalRequest: []byte(body)}
 	if !stream {
-		resp, err := exec.Execute(context.Background(), auth, req, opts)
+		resp, err := exec.Execute(ctx, auth, req, opts)
 		if err != nil {
 			return openAIClientTurn{Chat: amazonBedrockTurn{Error: err.Error()}}
 		}
 		return openAIClientTurn{Chat: amazonBedrockTurn{Content: gjson.GetBytes(resp.Payload, "choices.0.message.content").String(),
 			Finish: gjson.GetBytes(resp.Payload, "choices.0.finish_reason").String()}}
 	}
-	result, err := exec.ExecuteStream(context.Background(), auth, req, opts)
+	result, err := exec.ExecuteStream(ctx, auth, req, opts)
 	if err != nil {
 		return openAIClientTurn{Chat: amazonBedrockTurn{Error: err.Error()}}
 	}
@@ -244,7 +244,7 @@ func TestOpenAIMatchesNeoPiGateway(t *testing.T) {
 					t.Fatalf("turn %d: no catalog row %s", index+1, gjson.Get(turn.Body, "model").String())
 				}
 				upstream.turn(turn.Replies)
-				got := runOpenAITurn(t, exec, auth, turn.Route, turn.Body, info)
+				got := runOpenAITurn(context.Background(), t, exec, auth, turn.Route, turn.Body, info)
 				requests := upstream.requests()
 				if tc.Name == "responses-reasoning-tool" && index == 1 {
 					// NeoPi's Responses route stamps every echoed assistant turn

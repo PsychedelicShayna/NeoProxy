@@ -31,6 +31,12 @@ func TestResolveFollowsNeoPiFallbackRules(t *testing.T) {
 			`{"reasoning_effort":"xhigh"}`, false, Fallback{}, false},
 		{"strict kwargs whitelist strips the kwarg", 400, `{"error":{"message":"chat_template_kwargs.reasoning_effort is not supported"}}`,
 			`{"chat_template_kwargs":{"reasoning_effort":"high"}}`, false, Fallback{Kind: StripTemplateKwarg}, true},
+		{"string error envelope is read decoded", 400, `{"error":"Invalid reasoning.effort \"xhigh\"; try \"high\"."}`,
+			`{"reasoning":{"effort":"xhigh"}}`, false, Fallback{Value: "high"}, true},
+		{"flat message envelope", 400, `{"message":"reasoning_effort 'xhigh' invalid; allowed values: low, high"}`,
+			`{"reasoning_effort":"xhigh"}`, false, Fallback{Value: "high"}, true},
+		{"non-JSON body", 400, `not json: reasoning_effort "xhigh" is invalid, try "medium"`,
+			`{"reasoning_effort":"xhigh"}`, false, Fallback{Value: "medium"}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, ok := Resolve(tc.status, []byte(tc.body), []byte(tc.params), tc.disable)

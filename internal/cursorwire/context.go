@@ -59,11 +59,13 @@ type Message struct {
 }
 
 // Tool is a client function tool; Parameters is its JSON schema. Strict is
-// set only when a Responses client named it.
+// set only when a Responses client named it. Native is the native tool type
+// ("computer") of the Responses server's computer tool.
 type Tool struct {
 	Name, Description string
 	Parameters        any
 	Strict            *bool
+	Native            string
 }
 
 // Request is ParsedRequest: the context plus the options the Cursor stream
@@ -493,6 +495,11 @@ func ToolsJSON(tools []Tool) string {
 		item.Set("parameters", tool.Parameters)
 		if tool.Strict != nil {
 			item.Set("strict", *tool.Strict)
+		}
+		if tool.Native != "" {
+			native := &JSONObject{}
+			native.Set("type", tool.Native)
+			item.Set("native", native)
 		}
 		items = append(items, item)
 	}

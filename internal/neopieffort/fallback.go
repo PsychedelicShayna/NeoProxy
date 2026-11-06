@@ -5,6 +5,7 @@
 package neopieffort
 
 import (
+	"fmt"
 	"math"
 	"net/http"
 	"regexp"
@@ -68,11 +69,74 @@ var (
 	fieldRejectionPattern = regexp.MustCompile(`(?i)invalid|unsupported|not supported|not permitted|unknown|unexpected|unrecognized|rejected|extra input`)
 )
 
-// rejection is the error a server answered with: its status and body.
+// rejection is the error a server answered with: its status, decoded body,
+// raw body text and the message NeoPi's thrown OpenAIHttpError carries.
 type rejection struct {
 	status int
 	body   gjson.Result
 	text   string
+	thrown string
+}
+
+// maxDetailChars is openai-http's MAX_DETAIL_CHARS, in UTF-16 code units.
+const maxDetailChars = 4096
+
+// newRejection is captureOpenAIHttpError: a blank body is no body, a body
+// that is not JSON has no fields, and the thrown message is the status and
+// parseEnvelope's detail.
+func newRejection(status int, errorBody []byte) rejection {
+	r := rejection{status: status, text: string(errorBody)}
+	if strings.TrimSpace(r.text) == "" {
+		r.text = ""
+	} else if gjson.Valid(r.text) {
+		r.body = gjson.Parse(r.text)
+	}
+	detail := envelopeDetail(r.body, r.text)
+	if detail == "" {
+		r.thrown = fmt.Sprintf("%d status code (no body)", status)
+		return r
+	}
+	r.thrown = fmt.Sprintf("%d %s", status, truncateUTF16(detail, maxDetailChars))
+	return r
+}
+
+// envelopeDetail is OpenAIHttpError.parseEnvelope's detail: error.message
+// of an error object, a string-valued error, the body's own message, else
+// the raw body.
+func envelopeDetail(body gjson.Result, text string) string {
+	if !body.IsObject() {
+		return text
+	}
+	nonEmpty := func(value gjson.Result) bool { return value.Type == gjson.String && value.String() != "" }
+	envelope := body.Get("error")
+	switch {
+	case envelope.Type == gjson.JSON:
+		if message := envelope.Get("message"); nonEmpty(message) {
+			return message.String()
+		}
+		return text
+	case nonEmpty(envelope):
+		return envelope.String()
+	case nonEmpty(body.Get("message")):
+		return body.Get("message").String()
+	}
+	return text
+}
+
+// truncateUTF16 is String.prototype.slice(0, limit), keeping whole runes.
+func truncateUTF16(text string, limit int) string {
+	units := 0
+	for index, r := range text {
+		width := 1
+		if r > 0xFFFF {
+			width = 2
+		}
+		if units+width > limit {
+			return text[:index]
+		}
+		units += width
+	}
+	return text
 }
 
 // field is capturedStringField: error.<name>, else the body's own <name>.
@@ -86,12 +150,11 @@ func (r rejection) field(name string) string {
 	return ""
 }
 
-// message is collectMessageParts: the error's message (the body's message
-// for a server rejection), param, code and type, and the raw body,
-// newline-joined.
+// message is collectMessageParts: the thrown error's message, the body's
+// message, param, code and type, and the raw body, newline-joined.
 func (r rejection) message() string {
 	var parts []string
-	for _, part := range []string{r.field("message"), r.field("param"), r.field("code"), r.field("type"), r.text} {
+	for _, part := range []string{r.thrown, r.field("message"), r.field("param"), r.field("code"), r.field("type"), r.text} {
 		if strings.TrimSpace(part) != "" {
 			parts = append(parts, part)
 		}
@@ -106,7 +169,7 @@ func (r rejection) badRequest() bool {
 // Resolve is resolveOpenAIReasoningEffortFallback for a rejected request
 // body. ok is false when the rejection is not about the reasoning effort.
 func Resolve(status int, errorBody, params []byte, explicitDisable bool) (Fallback, bool) {
-	r := rejection{status: status, body: gjson.ParseBytes(errorBody), text: string(errorBody)}
+	r := newRejection(status, errorBody)
 	request := gjson.ParseBytes(params)
 	if strip, ok := resolveStripTemplateKwarg(r, request); ok {
 		return strip, true

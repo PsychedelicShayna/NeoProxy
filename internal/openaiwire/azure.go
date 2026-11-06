@@ -3,6 +3,7 @@ package openaiwire
 import (
 	"encoding/json"
 	"net/http"
+	"net/url"
 	"strings"
 
 	awsauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/aws"
@@ -70,8 +71,24 @@ func ShapeAzureResponses(model *registry.NeoPiModel, ctx Context, opts Options, 
 	if deployment == "" {
 		deployment = model.ID
 	}
-	url := strings.TrimRight(endpoint.BaseURL, "/") + "/responses?api-version=" + awsauth.EncodeURIComponent(version)
-	return &Request{URL: url, Header: header, Body: BuildAzureResponses(model, ctx, opts, deployment)}
+	address := strings.TrimRight(endpoint.BaseURL, "/") + "/responses?api-version=" + awsauth.EncodeURIComponent(version)
+	model = azureEndpointModel(model, endpoint.BaseURL)
+	return &Request{URL: address, Header: header, Body: BuildAzureResponses(model, ctx, opts, deployment)}
+}
+
+// azureEndpointModel is modelForAzureEndpoint: computer use the catalog
+// inferred (no authored setting) holds only on an HTTPS Azure OpenAI host.
+func azureEndpointModel(model *registry.NeoPiModel, baseURL string) *registry.NeoPiModel {
+	if model.SupportsComputerUseConfig != nil || !model.SupportsComputerUse {
+		return model
+	}
+	if parsed, err := url.Parse(strings.TrimRight(baseURL, "/")); err == nil && parsed.Scheme == "https" &&
+		(strings.HasSuffix(parsed.Hostname(), ".openai.azure.com") || parsed.Hostname() == "models.inference.ai.azure.com") {
+		return model
+	}
+	gated := model.Clone()
+	gated.SupportsComputerUse = false
+	return gated
 }
 
 // BuildAzureResponses is azure-openai-responses buildParams for a downstream
@@ -81,7 +98,7 @@ func ShapeAzureResponses(model *registry.NeoPiModel, ctx Context, opts Options, 
 func BuildAzureResponses(model *registry.NeoPiModel, ctx Context, opts Options, deployment string) json.RawMessage {
 	compat := model.Compat
 	input := omitUnsupportedImages(ctx.Input, model, ctx.NativeUserHistory)
-	input = buildInput(input, compat, ctx.ReconstructAssistantHistory, reasoningReplay{})
+	input = buildInput(input, compat, ctx.ReconstructAssistantHistory, reasoningReplay{}, model.SupportsComputerUse)
 	if len(ctx.SystemPrompts) > 0 {
 		role := "system"
 		if model.Reasoning && compat.SupportsDeveloperRole {
@@ -104,14 +121,7 @@ func BuildAzureResponses(model *registry.NeoPiModel, ctx Context, opts Options, 
 	if maxTokens, ok := azureOutputTokens(model, opts.MaxTokens); ok {
 		params.set("max_output_tokens", jsjson.Marshal(maxTokens))
 	}
-	if compat.SupportsSamplingParams {
-		if opts.Temperature != nil {
-			params.set("temperature", jsjson.Marshal(*opts.Temperature))
-		}
-		if opts.TopP != nil {
-			params.set("top_p", jsjson.Marshal(*opts.TopP))
-		}
-	}
+	applySampling(&params, compat, opts)
 	if shouldSendServiceTier(opts.ServiceTier, model.Provider) {
 		params.set("service_tier", jsjson.Marshal(opts.ServiceTier))
 	}
@@ -119,10 +129,10 @@ func BuildAzureResponses(model *registry.NeoPiModel, ctx Context, opts Options, 
 		params.set("include", jsjson.Marshal(uniqueStrings(opts.Include)))
 	}
 	if len(ctx.Tools) > 0 {
-		tools, emitted := azureTools(ctx.Tools, compat)
+		tools, emitted, computer := azureTools(ctx.Tools, compat, model.SupportsComputerUse)
 		if len(tools) > 0 {
 			params.set("tools", jsjson.Marshal(tools))
-			if choice := azureToolChoice(opts.ToolChoice, emitted); choice != nil {
+			if choice := azureToolChoice(opts.ToolChoice, emitted, computer); choice != nil {
 				params.set("tool_choice", choice)
 			}
 		}
@@ -154,45 +164,80 @@ func azureOutputTokens(model *registry.NeoPiModel, requested *float64) (float64,
 	return min(value, clamp), true
 }
 
-// azureTools is buildParams' tool serialization: function tools only, each
-// with the Responses-sanitized wire schema and strict:false.
-func azureTools(tools []json.RawMessage, compat *registry.NeoPiCompat) ([]json.RawMessage, map[string]bool) {
-	out := make([]json.RawMessage, 0, len(tools))
-	emitted := map[string]bool{}
+// azureTools is buildParams' tool serialization: the gateway's computer tool
+// natively for a model with computer use, else as a plain function; function
+// tools with the Responses-sanitized wire schema and strict:false; nothing
+// else (the gateway forwards no other hosted tool). native reports the
+// native computer tool.
+func azureTools(tools []json.RawMessage, compat *registry.NeoPiCompat, computerUse bool) (out []json.RawMessage, emitted map[string]bool, native bool) {
+	out = make([]json.RawMessage, 0, len(tools))
+	emitted = map[string]bool{}
 	for _, raw := range tools {
 		tool := gjson.ParseBytes(raw)
-		if tool.Get("type").String() != "function" {
+		name, description, parameters := tool.Get("name").String(), tool.Get("description").String(), tool.Get("parameters")
+		switch tool.Get("type").String() {
+		case "computer":
+			if computerUse {
+				out = append(out, jsjson.Object(jsjson.Field{Name: "type", Value: jsjson.Marshal("computer")}))
+				native = true
+				continue
+			}
+			// The gateway's computer tool has no description or parameters.
+			name, description, parameters = "computer", "", gjson.Parse("{}")
+		case "function":
+		default:
 			continue
 		}
-		name := tool.Get("name").String()
-		parameters, _ := codexwire.ToolParametersSchema(tool.Get("parameters"), false, compat.RejectRootObjectUnion)
+		schema, _ := codexwire.ToolParametersSchema(parameters, false, compat.RejectRootObjectUnion)
 		out = append(out, jsjson.Object(
 			jsjson.Field{Name: "type", Value: jsjson.Marshal("function")},
 			jsjson.Field{Name: "name", Value: jsjson.Marshal(name)},
-			jsjson.Field{Name: "description", Value: jsjson.Marshal(tool.Get("description").String())},
-			jsjson.Field{Name: "parameters", Value: parameters},
+			jsjson.Field{Name: "description", Value: jsjson.Marshal(description)},
+			jsjson.Field{Name: "parameters", Value: schema},
 			jsjson.Field{Name: "strict", Value: jsjson.Marshal(false)},
 		))
 		emitted[name] = true
 	}
-	return out, emitted
+	return out, emitted, native
 }
 
-// azureToolChoice is mapToOpenAIResponsesToolChoice kept only when it names
-// a mode or a function the request carries.
-func azureToolChoice(choice json.RawMessage, emitted map[string]bool) json.RawMessage {
+// azureToolChoice is the gateway's tool choice as streamSimple hands it to
+// buildParams (mapToolChoice, mapOpenAiToolChoice, then
+// mapToOpenAIResponsesToolChoice), kept only when it names a mode or a tool
+// the request carries. Choosing another hosted tool, or allowed_tools, is
+// "auto"; choosing the computer tool itself names no function and is lost;
+// a function choice naming the native computer tool selects it.
+func azureToolChoice(choice json.RawMessage, emitted map[string]bool, nativeComputer bool) json.RawMessage {
 	if choice == nil {
 		return nil
 	}
 	parsed := gjson.ParseBytes(choice)
 	if parsed.Type == gjson.String {
-		return jsjson.Marshal(parsed.String())
+		switch mode := parsed.String(); mode {
+		case "auto", "none", "required":
+			return jsjson.Marshal(mode)
+		}
+		return nil
 	}
-	if parsed.Get("type").String() != "function" || !emitted[parsed.Get("name").String()] {
+	if !parsed.IsObject() || !parsed.Get("type").Exists() {
+		return nil
+	}
+	switch parsed.Get("type").String() {
+	case "function", "custom":
+	case "computer":
+		return nil
+	default:
+		return jsjson.Marshal("auto")
+	}
+	name := parsed.Get("name").String()
+	if nativeComputer && name == "computer" {
+		return jsjson.Object(jsjson.Field{Name: "type", Value: jsjson.Marshal("computer")})
+	}
+	if !emitted[name] {
 		return nil
 	}
 	return jsjson.Object(
 		jsjson.Field{Name: "type", Value: jsjson.Marshal("function")},
-		jsjson.Field{Name: "name", Value: jsjson.Marshal(parsed.Get("name").String())},
+		jsjson.Field{Name: "name", Value: jsjson.Marshal(name)},
 	)
 }

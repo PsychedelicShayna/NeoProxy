@@ -140,6 +140,11 @@ func ParseOpenAIResponses(body []byte, header func(string) string) (*Request, er
 		out.Context.SystemPrompt = system
 	}
 	for _, tool := range root.Get("tools").Array() {
+		if tool.Get("type").String() == "computer" {
+			// buildTools' native computer tool: no description or parameters.
+			out.Context.Tools = append(out.Context.Tools, Tool{Name: "computer", Parameters: &JSONObject{}, Native: "computer"})
+			continue
+		}
 		if tool.Get("type").String() != "function" {
 			continue
 		}
