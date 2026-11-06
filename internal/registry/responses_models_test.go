@@ -142,3 +142,13 @@ func TestOpenAIDiscoveryIsTheUnionOfListingAndCatalog(t *testing.T) {
 		t.Errorf("known model %s does not resolve for a request", omitted)
 	}
 }
+
+// The Responses catalog carries each row's token tariff, so usage on an
+// OpenAI key is priced, discovered rows built on a known row included.
+func TestResponsesRowsCarryTheirTariff(t *testing.T) {
+	row := ResponsesNeoPiModel(ResponsesOpenAI, "gpt-5.5", []DiscoveredResponsesModel{{ID: "gpt-5.5"}})
+	cost, ok := row.TokenCost()
+	if !ok || cost != (NeoPiCost{Input: 5, Output: 30, CacheRead: 0.5}) {
+		t.Fatalf("gpt-5.5 tariff = %+v (priced %v)", cost, ok)
+	}
+}

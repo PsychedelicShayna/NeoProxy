@@ -17,6 +17,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	internallogging "github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
@@ -636,7 +637,7 @@ func (r *UsageReporter) buildRecordForModel(model string, detail usage.Detail, f
 	if model == r.model {
 		responseModel = r.ResponseModel()
 	}
-	return usage.Record{
+	record := usage.Record{
 		RequestID:           r.requestID,
 		TraceID:             r.traceID,
 		Provider:            r.provider,
@@ -667,6 +668,30 @@ func (r *UsageReporter) buildRecordForModel(model string, detail usage.Detail, f
 		Fail:                fail,
 		Detail:              detail,
 	}
+	record.CostUSD, record.CostModel = r.usageCost(model, responseModel, detail)
+	return record
+}
+
+// usageCost prices the request's tokens by the tariff of the model that
+// served it: the upstream's own model name when it reported one, else the
+// requested model. A served model with no known price leaves the cost
+// unknown rather than billing it at the requested model's price, and so does
+// incomplete token accounting. The breakdown is derived as the usage sinks
+// derive it, for executors that report only the flat token counts.
+func (r *UsageReporter) usageCost(requested, served string, detail usage.Detail) (float64, string) {
+	breakdown := usage.EnsureTokenBreakdownForProvider(detail, r.provider, r.executorType).TokenBreakdown
+	if !breakdown.Valid() || breakdown.Quality != usage.TokenAccountingQualityComplete || breakdown.TotalTokens <= 0 {
+		return 0, ""
+	}
+	priced := thinking.ParseSuffix(requested).ModelName
+	if served != "" {
+		priced = served
+	}
+	tariff, ok := registry.ModelTariff(registry.GetGlobalRegistry().GetModelInfo(priced, r.provider))
+	if !ok {
+		return 0, ""
+	}
+	return tariff.Cost(breakdown.Input.UncachedTokens, breakdown.Input.CacheReadTokens, breakdown.Input.CacheWriteTokens, breakdown.Output.TotalTokens), priced
 }
 
 func failFromErrors(errs ...error) usage.Failure {

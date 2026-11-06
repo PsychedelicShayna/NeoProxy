@@ -47,10 +47,32 @@ type responsesNeoPiExport struct {
 	Templates map[string]map[string]NeoPiModel `json:"templates"`
 }
 
+// responsesNeoPiTariffs reads each exported row's token tariff, which the
+// unexported cost field cannot take from JSON itself.
+type responsesNeoPiTariffs struct {
+	Seeds     map[string][]struct{ Cost NeoPiCost }          `json:"seeds"`
+	Templates map[string]map[string]struct{ Cost NeoPiCost } `json:"templates"`
+}
+
 var responsesNeoPiCatalogs = func() responsesNeoPiExport {
 	var export responsesNeoPiExport
+	var tariffs responsesNeoPiTariffs
 	if err := json.Unmarshal(responsesNeoPiJSON, &export); err != nil {
 		panic(fmt.Sprintf("registry: responses_neopi.json: %v", err))
+	}
+	if err := json.Unmarshal(responsesNeoPiJSON, &tariffs); err != nil {
+		panic(fmt.Sprintf("registry: responses_neopi.json tariffs: %v", err))
+	}
+	for provider, rows := range export.Seeds {
+		for i := range rows {
+			rows[i].cost = tariffs.Seeds[provider][i].Cost
+		}
+	}
+	for provider, templates := range export.Templates {
+		for category, row := range templates {
+			row.cost = tariffs.Templates[provider][category].Cost
+			templates[category] = row
+		}
 	}
 	return export
 }()

@@ -58,6 +58,12 @@ type Record struct {
 	ResponseServiceTier string
 	// ResponseModel stores the model name reported by the upstream response, empty when unknown.
 	ResponseModel string
+	// CostUSD is the request's API cost at list price, priced by CostModel's
+	// tariff: the model that served the response when the upstream named one,
+	// else the requested model. Zero with an empty CostModel when that model
+	// is unpriced or the token accounting is incomplete.
+	CostUSD   float64
+	CostModel string
 	// Generate reports whether the client requested actual generation.
 	// nil or true means generation is enabled; only an explicit false disables generation.
 	// Use GenerateFlag to set the value and GenerateEnabled to read it with the default.

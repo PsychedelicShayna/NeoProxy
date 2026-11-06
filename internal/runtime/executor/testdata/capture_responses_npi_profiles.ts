@@ -52,6 +52,8 @@ export const project = (model: any) => ({
 			}
 		: {}),
 	compat: model.compat,
+	// The token tariff (USD per million) usage is billed at.
+	cost: { input: model.cost?.input ?? 0, output: model.cost?.output ?? 0, cacheRead: model.cost?.cacheRead ?? 0, cacheWrite: model.cost?.cacheWrite ?? 0 },
 });
 
 const providers = ["meta", "muse-code", "sakana", "abliteration", "bedrock-mantle"];
