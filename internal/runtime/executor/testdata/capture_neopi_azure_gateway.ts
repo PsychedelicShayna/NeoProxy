@@ -283,6 +283,56 @@ const scenarios: Scenario[] = [
 		responsesTurn([...r1, toolCall, { type: "function_call_output", call_id: "call_1", output: [{ type: "input_text", text: "see" }, { type: "input_image", image_url: image }] }], [hello(2)], { tools: [responsesLookup] }),
 	),
 	one("history-bom-call-id-dropped", responsesTurn([...r1, call("fc_a", "\uFEFF", "lookup", "{}"), { type: "function_call_output", call_id: "\uFEFF", output: "one" }, { role: "user", content: [{ type: "input_text", text: "Next?" }] }], [hello(2)], { tools: [responsesLookup] })),
+	...[
+		["chat-array-arguments", "[]"],
+		["chat-invalid-arguments", "not-json"],
+	].map(([name, args]) =>
+		one(
+			name,
+			chatTurn(
+				[...h1, { role: "assistant", content: null, tool_calls: [{ id: "call_1", type: "function", function: { name: "lookup", arguments: args } }] }, { role: "tool", tool_call_id: "call_1", content: "found" }, user("Next?")],
+				[hello(2)],
+				{ tools: [lookup] },
+			),
+		),
+	),
+	one(
+		"chat-duplicate-call-ids",
+		chatTurn(
+			[
+				...h1,
+				{ role: "assistant", content: null, tool_calls: [{ id: "call_1", type: "function", function: { name: "lookup", arguments: '{"query":"a"}' } }, { id: "call_1", type: "function", function: { name: "lookup", arguments: '{"query":"b"}' } }] },
+				{ role: "tool", tool_call_id: "call_1", content: "first" },
+				{ role: "tool", tool_call_id: "call_1", content: "second" },
+				user("Next?"),
+			],
+			[hello(2)],
+			{ tools: [lookup] },
+		),
+	),
+	one(
+		"chat-delayed-tool-result",
+		chatTurn([...h1, { role: "assistant", content: null, tool_calls: [{ id: "call_1", type: "function", function: { name: "lookup", arguments: "{}" } }] }, user("Continue"), { role: "tool", tool_call_id: "call_1", content: "real answer" }], [hello(2)], { tools: [lookup] }),
+	),
+	one(
+		"chat-tool-remote-image",
+		chatTurn(
+			[...h1, { role: "assistant", content: null, tool_calls: [{ id: "call_1", type: "function", function: { name: "lookup", arguments: "{}" } }] }, { role: "tool", tool_call_id: "call_1", content: [{ type: "image_url", image_url: { url: "https://example.com/picture.png" } }] }, user("Next?")],
+			[hello(2)],
+			{ tools: [lookup] },
+			"gpt-4o",
+		),
+	),
+	one(
+		"chat-tool-data-image",
+		chatTurn(
+			[...h1, { role: "assistant", content: null, tool_calls: [{ id: "call_1", type: "function", function: { name: "lookup", arguments: "{}" } }] }, { role: "tool", tool_call_id: "call_1", content: [{ type: "text", text: "see" }, { type: "image_url", image_url: { url: image } }] }, user("Next?")],
+			[hello(2)],
+			{ tools: [lookup] },
+			"gpt-4o",
+		),
+	),
+	one("chat-developer-message", chatTurn([system, { role: "developer", content: "Be brief." }, user("First question?")], [hello(1)])),
 	// Failures.
 	one("error-400", chatTurn(h1, [azureError(400, "Unsupported value: 'temperature'.", "unsupported_value", "temperature")])),
 	one("error-429-then-success", chatTurn(h1, [{ status: 429, body: JSON.stringify({ error: { message: "Rate limit reached.", code: "429" } }) }, hello(1)])),

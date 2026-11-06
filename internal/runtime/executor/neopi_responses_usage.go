@@ -111,45 +111,17 @@ func restoreNeoPiSourceIntent(from sdktranslator.Format, source []byte, resolved
 	conversation.Input = openaiwire.NormalizeConstructedUserMessages(conversation.Input)
 }
 
-// restoreChatSourceIntent undoes the chat-to-Codex translation's defaults
-// that NeoPi's chat parse (openai-chat-server.ts parseRequest) never sees:
-// system messages become the context's system prompt rather than developer
-// input items, no reasoning effort is requested unless the client named one,
-// and a function tool is strict only by the client's own word.
+// restoreChatSourceIntent replaces the chat-to-Codex translation with what
+// NeoPi's chat parse (openai-chat-server.ts parseRequest) produces: the
+// history as the chat server parses it (system messages as the context's
+// system prompt, every call and result kept for transformMessages to pair),
+// no reasoning effort unless the client named one, and a function tool
+// strict only by the client's own word.
 func restoreChatSourceIntent(source []byte, resolvedModel string, conversation *openaiwire.Context, options *openaiwire.Options) {
 	root := gjson.ParseBytes(source)
 	if parsed, err := cursorwire.ParseOpenAIChat(source, func(string) string { return "" }); err == nil {
-		// The translation emits one developer message item per system or
-		// developer chat message, in order, and nothing else with that role.
-		var roles []string
-		for _, message := range root.Get("messages").Array() {
-			if role := message.Get("role").String(); role == "system" || role == "developer" {
-				roles = append(roles, role)
-			}
-		}
-		var developerItems []int
-		for index, item := range conversation.Input {
-			parsedItem := gjson.ParseBytes(item)
-			if parsedItem.Get("type").String() == "message" && parsedItem.Get("role").String() == "developer" {
-				developerItems = append(developerItems, index)
-			}
-		}
-		if len(roles) == len(developerItems) {
-			drop := map[int]bool{}
-			for i, role := range roles {
-				if role == "system" {
-					drop[developerItems[i]] = true
-				}
-			}
-			kept := conversation.Input[:0:0]
-			for index, item := range conversation.Input {
-				if !drop[index] {
-					kept = append(kept, item)
-				}
-			}
-			conversation.Input = kept
-			conversation.SystemPrompts = parsed.Context.SystemPrompt
-		}
+		conversation.Input = openaiwire.ChatServerItems(parsed.Context.Messages)
+		conversation.SystemPrompts = parsed.Context.SystemPrompt
 	}
 	explicit := root.Get("reasoning_effort").Exists() || thinking.ParseSuffix(root.Get("model").String()).HasSuffix || thinking.ParseSuffix(resolvedModel).HasSuffix
 	if !explicit {
