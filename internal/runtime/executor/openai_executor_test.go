@@ -328,3 +328,123 @@ func openAIUpstreamMessage(failure string) string {
 	}
 	return first
 }
+
+// openAIChatTurn streams one chat turn through exec with metadata set; the
+// upstream records what was sent.
+func openAIChatTurn(t *testing.T, exec *NeoPiResponsesExecutor, auth *cliproxyauth.Auth, body string, metadata map[string]any) {
+	t.Helper()
+	var info *registry.ModelInfo
+	for _, row := range registry.ResponsesModels(registry.ResponsesOpenAI, "openai", "openai", nil) {
+		if row.ID == gjson.Get(body, "model").String() {
+			info = row
+		}
+	}
+	if metadata == nil {
+		metadata = map[string]any{}
+	}
+	metadata["cliproxy.resolved_api_key_model_info"] = info
+	req := cliproxyexecutor.Request{Model: gjson.Get(body, "model").String(), Payload: []byte(body), Metadata: metadata}
+	result, err := exec.ExecuteStream(context.Background(), auth, req, cliproxyexecutor.Options{SourceFormat: sdktranslator.FormatOpenAI, Stream: true, OriginalRequest: []byte(body)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for chunk := range result.Chunks {
+		if chunk.Err != nil {
+			t.Fatal(chunk.Err)
+		}
+	}
+}
+
+func openAIReply(id string) openAIGatewayReply {
+	return openAIGatewayReply{Status: 200, Events: []json.RawMessage{
+		json.RawMessage(`{"type":"response.created","response":{"id":"` + id + `","status":"in_progress","output":[]}}`),
+		json.RawMessage(`{"type":"response.output_item.done","output_index":0,"item":{"id":"msg_` + id + `","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"ok","annotations":[]}]}}`),
+		json.RawMessage(`{"type":"response.completed","response":{"id":"` + id + `","status":"completed","output":[]}}`),
+	}}
+}
+
+func openAITestSetup(t *testing.T, cfg *config.Config) (*NeoPiResponsesExecutor, *openAIGatewayServer, *cliproxyauth.Auth) {
+	t.Helper()
+	saved := neoPiGatewaySessions
+	neoPiGatewaySessions = neopisession.NewStore(neopisession.MaxSessions)
+	t.Cleanup(func() { neoPiGatewaySessions = saved })
+	t.Setenv("PI_OPENAI_STATEFUL", "")
+	upstream := &openAIGatewayServer{}
+	server := httptest.NewServer(upstream)
+	t.Cleanup(server.Close)
+	exec := NewNeoPiResponsesExecutor(registry.ResponsesOpenAI, cfg)
+	exec.StreamSimple = true
+	auth := &cliproxyauth.Auth{ID: "openai-a", Provider: registry.ResponsesOpenAI, Attributes: map[string]string{"api_key": "sk-test", "base_url": server.URL + "/v1"}}
+	return exec, upstream, auth
+}
+
+const (
+	openAITurn1 = `{"model":"gpt-5.5","stream":true,"messages":[{"role":"user","content":"one"}]}`
+	openAITurn2 = `{"model":"gpt-5.5","stream":true,"messages":[{"role":"user","content":"one"},{"role":"assistant","content":"ok"},{"role":"user","content":"two"}]}`
+	openAITurn3 = `{"model":"gpt-5.5","stream":true,"messages":[{"role":"user","content":"one"},{"role":"assistant","content":"ok"},{"role":"user","content":"two"},{"role":"assistant","content":"ok"},{"role":"user","content":"three"}]}`
+)
+
+// Payload rules are the last word on every body the chain sends: the first
+// full turn, the previous_response_id delta, and the full-history retry after
+// a stale baseline. The chain itself compares the bodies before the rules, so
+// a rule that removes or rewrites a field never breaks the append baseline.
+func TestOpenAIPayloadRulesApplyLastOnEveryChainedBody(t *testing.T) {
+	cfg := &config.Config{Payload: config.PayloadConfig{
+		Override: []config.PayloadRule{{Models: []config.PayloadModelRule{{Name: "*"}}, Params: map[string]any{"store": false, "metadata.tag": "configured"}}},
+		Filter:   []config.PayloadFilterRule{{Models: []config.PayloadModelRule{{Name: "*"}}, Params: []string{"prompt_cache_key"}}},
+	}}
+	exec, upstream, auth := openAITestSetup(t, cfg)
+	stale := openAIGatewayReply{Status: 400, Body: `{"error":{"message":"Previous response with id 'resp_1' not found.","type":"invalid_request_error","param":"previous_response_id","code":"previous_response_not_found"}}`}
+	var sent []string
+	for _, turn := range []struct {
+		body    string
+		replies []openAIGatewayReply
+	}{{openAITurn1, []openAIGatewayReply{openAIReply("resp_1")}}, {openAITurn2, []openAIGatewayReply{stale, openAIReply("resp_2")}}, {openAITurn3, []openAIGatewayReply{openAIReply("resp_3")}}} {
+		upstream.turn(turn.replies)
+		openAIChatTurn(t, exec, auth, turn.body, nil)
+		for _, request := range upstream.requests() {
+			sent = append(sent, request.body)
+		}
+	}
+	if len(sent) != 4 {
+		t.Fatalf("requests = %d, want full, chained, retry, chained", len(sent))
+	}
+	for i, body := range sent {
+		if gjson.Get(body, "store").Bool() || gjson.Get(body, "metadata.tag").String() != "configured" || gjson.Get(body, "prompt_cache_key").Exists() {
+			t.Errorf("request %d: payload rules did not win: %s", i, body)
+		}
+	}
+	for i, want := range []string{"", "resp_1", "", "resp_2"} {
+		if got := gjson.Get(sent[i], "previous_response_id").String(); got != want {
+			t.Errorf("request %d previous_response_id = %q, want %q", i, got, want)
+		}
+	}
+}
+
+// A retained chain belongs to one downstream caller and one account: two
+// callers with identical histories never chain onto each other's responses,
+// and the same conversation on another account replays its history in full.
+func TestOpenAIChainsStayWithTheirCallerAndAccount(t *testing.T) {
+	exec, upstream, auth := openAITestSetup(t, &config.Config{})
+	caller := func(name string) map[string]any { return map[string]any{cliproxyexecutor.CallerScopeMetadataKey: name} }
+	previous := func(body string, metadata map[string]any, account *cliproxyauth.Auth, reply string) string {
+		upstream.turn([]openAIGatewayReply{openAIReply(reply)})
+		openAIChatTurn(t, exec, account, body, metadata)
+		requests := upstream.requests()
+		if len(requests) != 1 {
+			t.Fatalf("requests = %d", len(requests))
+		}
+		return gjson.Get(requests[0].body, "previous_response_id").String()
+	}
+	previous(openAITurn1, caller("caller-a"), auth, "resp_a1")
+	if got := previous(openAITurn2, caller("caller-b"), auth, "resp_b2"); got != "" {
+		t.Errorf("caller B chained onto %q", got)
+	}
+	if got := previous(openAITurn2, caller("caller-a"), auth, "resp_a2"); got != "resp_a1" {
+		t.Errorf("caller A previous_response_id = %q, want resp_a1", got)
+	}
+	other := &cliproxyauth.Auth{ID: "openai-b", Provider: auth.Provider, Attributes: auth.Attributes}
+	if got := previous(openAITurn3, caller("caller-a"), other, "resp_a3"); got != "" {
+		t.Errorf("another account chained onto %q", got)
+	}
+}
