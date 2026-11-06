@@ -180,6 +180,11 @@ func validateCatalogKey(ctx context.Context, info ProviderInfo, base string, pre
 	default:
 		return base, nil, nil, validateResponsesKey(ctx, base, key)
 	}
+	if info.ID == registry.ResponsesOpenAI {
+		// NeoPi's openai auth rule has no validate hook: the key is kept as
+		// entered, and discovery lists its models once it serves.
+		return base, nil, nil, nil
+	}
 	if info.ID == "zai" {
 		return zaiauth.CodingPlanBaseURL, nil, nil, validateZaiKey(ctx, key)
 	}
