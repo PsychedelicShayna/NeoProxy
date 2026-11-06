@@ -19,12 +19,25 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 )
 
-func TestCodexDiscoveryReplacesRosterAndPreservesItOnTransientFailure(t *testing.T) {
+// An account's roster is its live listing (with the listing's metadata)
+// followed by every known model the listing omits; a transient failure keeps
+// the last good listing, and an empty listing leaves the known catalog served.
+func TestCodexDiscoveryServesListingPlusKnownCatalogAndPreservesItOnTransientFailure(t *testing.T) {
 	a := &coreauth.Auth{ID: "codex-live-roster", Provider: "codex", Metadata: map[string]any{"access_token": "fake-token", "account_id": "account-a"}}
 	cfg := &config.Config{}
 	token, account, base, key, scope := codexDiscoveryCredential(cfg, a)
 	entry := &codexModelCatalogEntry{key: key, scope: scope, cancel: func() {}}
 	s := &Service{cfg: cfg, codexCatalog: map[string]*codexModelCatalogEntry{a.ID: entry}}
+	known := registry.GetCodexModels()
+	knownWithout := func(id string) int {
+		n := 0
+		for _, model := range known {
+			if model.ID != id {
+				n++
+			}
+		}
+		return n
+	}
 	status, response := http.StatusOK, `{"models":[{"slug":"gpt-6.1-terra","supported_reasoning_levels":[{"effort":"high"}],"context_window":500000}]}`
 	ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", claudeModelsTransport(func(r *http.Request) (*http.Response, error) {
 		if r.Header.Get("Authorization") != "Bearer "+token || r.Header.Get("Chatgpt-Account-Id") != account {
@@ -35,8 +48,8 @@ func TestCodexDiscoveryReplacesRosterAndPreservesItOnTransientFailure(t *testing
 	before := time.Now()
 	s.fetchCodexModels(ctx, cfg, a, token, account, base, entry)
 	listed := s.codexModelsForAuth(cfg, a, before)
-	if len(listed) != 1 || listed[0].ID != "gpt-6.1-terra" || listed[0].Codex.ModelsETag != `"live-roster"` || !slices.Equal(listed[0].Thinking.Levels, []string{"low", "medium", "high", "xhigh", "max"}) {
-		t.Fatalf("live roster was merged into stale static models or lost metadata: %#v", listed)
+	if len(listed) != 1+knownWithout("gpt-6.1-terra") || listed[0].ID != "gpt-6.1-terra" || listed[0].Codex.ModelsETag != `"live-roster"` || !slices.Equal(listed[0].Thinking.Levels, []string{"low", "medium", "high", "xhigh", "max"}) {
+		t.Fatalf("roster is not the live row (with its metadata) followed by the known catalog: %d rows, first %#v", len(listed), listed[0])
 	}
 	if entry.nextFetch.Before(before.Add(codexModelTTL)) || entry.nextFetch.After(time.Now().Add(codexModelTTL)) {
 		t.Fatal("successful non-empty discovery did not use the source two-hour cache")
@@ -46,15 +59,15 @@ func TestCodexDiscoveryReplacesRosterAndPreservesItOnTransientFailure(t *testing
 	before = time.Now()
 	s.fetchCodexModels(ctx, cfg, a, token, account, base, entry)
 	listed = s.codexModelsForAuth(cfg, a, before)
-	if len(listed) != 1 || listed[0].ID != "gpt-6.1-terra" || entry.nextFetch.Before(before.Add(codexModelRetry)) || entry.nextFetch.After(time.Now().Add(codexModelRetry)) {
+	if len(listed) == 0 || listed[0].ID != "gpt-6.1-terra" || listed[0].Codex.ModelsETag != `"live-roster"` || entry.nextFetch.Before(before.Add(codexModelRetry)) || entry.nextFetch.After(time.Now().Add(codexModelRetry)) {
 		t.Fatal("transient failure lost the last good roster or failed to schedule a short retry")
 	}
 	status, response = http.StatusOK, `{"models":[]}`
 	entry.cancel = func() {}
 	before = time.Now()
 	s.fetchCodexModels(ctx, cfg, a, token, account, base, entry)
-	if listed = s.codexModelsForAuth(cfg, a, before); len(listed) != 0 || entry.nextFetch.After(time.Now().Add(codexModelRetry)) {
-		t.Fatal("successful empty discovery resurrected bundled models or froze the empty catalog")
+	if listed = s.codexModelsForAuth(cfg, a, before); len(listed) != len(known) || entry.nextFetch.After(time.Now().Add(codexModelRetry)) {
+		t.Fatalf("an empty listing must leave the known catalog (%d rows) and retry soon: got %d", len(known), len(listed))
 	}
 }
 
@@ -71,7 +84,7 @@ func TestCodexDiscoveryIsolatesAccountChangesButKeepsSameAccountRotation(t *test
 	rotated := a.Clone()
 	rotated.Metadata["access_token"] = "fake-two"
 	listed := s.codexModelsForAuth(cfg, rotated, time.Now())
-	if len(listed) != 1 || listed[0].ID != "account-private-model" {
+	if len(listed) == 0 || listed[0].ID != "account-private-model" {
 		t.Fatal("same-account token rotation erased its live model roster")
 	}
 	(*listed[0].Codex.ServiceTiers)[0] = "mutated-by-consumer"
@@ -205,8 +218,29 @@ func TestCodexDiscoveryPublishesAccountRostersToBothModelAPIs(t *testing.T) {
 			}
 		}
 	}
-	assertRoster([]string{"discovery-a/gpt-6.1-terra", "discovery-b/account-b-only"})
+	// Each account publishes its own listing followed by the known catalog;
+	// another account's private model never appears under it.
+	roster := func(prefix string, listed ...string) []string {
+		out := make([]string, 0, len(listed))
+		seen := map[string]bool{}
+		for _, id := range listed {
+			out = append(out, prefix+id)
+			seen[id] = true
+		}
+		for _, model := range registry.GetCodexModels() {
+			if !seen[model.ID] {
+				out = append(out, prefix+model.ID)
+			}
+		}
+		return out
+	}
+	both := func(a, b []string) []string {
+		out := append(append([]string(nil), a...), b...)
+		slices.Sort(out)
+		return out
+	}
+	assertRoster(both(roster("discovery-a/", "gpt-6.1-terra"), roster("discovery-b/", "account-b-only")))
 	responses["a"] = `{"models":[]}`
 	refresh(accounts[0])
-	assertRoster([]string{"discovery-b/account-b-only"})
+	assertRoster(both(roster("discovery-a/"), roster("discovery-b/", "account-b-only")))
 }

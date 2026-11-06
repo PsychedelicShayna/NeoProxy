@@ -196,11 +196,23 @@ func (d *neoPiDiscovery) models(a *coreauth.Auth, now time.Time) ([]*ModelInfo, 
 	if entry.models == nil {
 		return d.bundled(a), stale
 	}
+	// The served roster is the union of the listing and the known catalog: a
+	// known model the listing leaves out (pulled from discoverability, never
+	// announced, or not entitled to this account) stays offered, after the
+	// listed rows. An account that cannot serve it learns so through the
+	// conductor's per-account model cooldown on its model-not-found answer.
 	out := make([]*ModelInfo, 0, len(entry.models))
+	listed := make(map[string]bool, len(entry.models))
 	for _, model := range entry.models {
 		clone := *model
 		clone.NeoPi = model.NeoPi.Clone()
 		out = append(out, &clone)
+		listed[model.ID] = true
+	}
+	for _, model := range d.bundled(a) {
+		if !listed[model.ID] {
+			out = append(out, model)
+		}
 	}
 	return out, stale
 }
