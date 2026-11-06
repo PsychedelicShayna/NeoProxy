@@ -246,6 +246,43 @@ const scenarios: Scenario[] = [
 	one("history-blank-call-id-dropped", responsesTurn([...r1, call("fc_a", "   ", "lookup", "{}"), { type: "function_call_output", call_id: "   ", output: "one" }, { role: "user", content: [{ type: "input_text", text: "Next?" }] }], [hello(2)], { tools: [responsesLookup] })),
 	one("history-dotted-name-dropped", responsesTurn([...r1, call("fc_a", "call_d", "lookup.run", "{}"), { type: "function_call_output", call_id: "call_d", output: "one" }, { role: "user", content: [{ type: "input_text", text: "Next?" }] }], [hello(2)], { tools: [responsesLookup] })),
 	one("computer-plain-screenshot-answers-function", responsesTurn([...r1, toolCall, screenshot({ call_id: "call_1" }), { role: "user", content: [{ type: "input_text", text: "Next?" }] }], [hello(2)], { tools: [computerTool, responsesLookup] }, PLAIN)),
+	one(
+		"history-malformed-then-valid-same-id",
+		responsesTurn(
+			[...r1, call("fc_a", "call_1", "bad name", "{}"), { role: "assistant", content: "Trying again" }, call("fc_b", "call_1", "lookup", "{}"), { type: "function_call_output", call_id: "call_1", output: "real answer" }, { role: "user", content: [{ type: "input_text", text: "Next?" }] }],
+			[hello(2)],
+			{ tools: [responsesLookup] },
+		),
+	),
+	one(
+		"chat-composite-tool-ids",
+		chatTurn(
+			[
+				...h1,
+				{ role: "assistant", content: null, tool_calls: [{ id: "call_A|first", type: "function", function: { name: "first", arguments: "{}" } }, { id: "call_A|second", type: "function", function: { name: "second", arguments: "{}" } }] },
+				{ role: "tool", tool_call_id: "call_A|second", content: "second answer" },
+				user("Next?"),
+			],
+			[hello(2)],
+			{ tools: [{ type: "function", function: { name: "first", parameters: { type: "object", properties: {} } } }, { type: "function", function: { name: "second", parameters: { type: "object", properties: {} } } }] },
+		),
+	),
+	one("history-missing-arguments", responsesTurn([...r1, { type: "function_call", call_id: "call_1", name: "lookup" }, { type: "function_call_output", call_id: "call_1", output: "found" }], [hello(2)], { tools: [responsesLookup] })),
+	one("history-array-arguments", responsesTurn([...r1, call("fc_1", "call_1", "lookup", "[]"), { type: "function_call_output", call_id: "call_1", output: "found" }], [hello(2)], { tools: [responsesLookup] })),
+	one("history-spaced-arguments", responsesTurn([...r1, call("fc_1", "call_1", "lookup", '{ "query" : "x" }'), { type: "function_call_output", call_id: "call_1", output: "found" }], [hello(2)], { tools: [responsesLookup] })),
+	one(
+		"history-legacy-output-blocks",
+		responsesTurn([...r1, toolCall, { type: "function_call_output", call_id: "call_1", output: [{ type: "output_text", text: "A" }, { type: "refusal", refusal: "B" }] }], [hello(2)], { tools: [responsesLookup] }),
+	),
+	one(
+		"history-input-text-output-blocks",
+		responsesTurn([...r1, toolCall, { type: "function_call_output", call_id: "call_1", output: [{ type: "input_text", text: "a" }, { type: "input_text", text: "b" }] }], [hello(2)], { tools: [responsesLookup] }),
+	),
+	one(
+		"history-image-output-blocks",
+		responsesTurn([...r1, toolCall, { type: "function_call_output", call_id: "call_1", output: [{ type: "input_text", text: "see" }, { type: "input_image", image_url: image }] }], [hello(2)], { tools: [responsesLookup] }),
+	),
+	one("history-bom-call-id-dropped", responsesTurn([...r1, call("fc_a", "\uFEFF", "lookup", "{}"), { type: "function_call_output", call_id: "\uFEFF", output: "one" }, { role: "user", content: [{ type: "input_text", text: "Next?" }] }], [hello(2)], { tools: [responsesLookup] })),
 	// Failures.
 	one("error-400", chatTurn(h1, [azureError(400, "Unsupported value: 'temperature'.", "unsupported_value", "temperature")])),
 	one("error-429-then-success", chatTurn(h1, [{ status: 429, body: JSON.stringify({ error: { message: "Rate limit reached.", code: "429" } }) }, hello(1)])),

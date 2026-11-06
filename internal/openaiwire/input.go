@@ -9,6 +9,7 @@ import (
 	"unicode/utf16"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/codexwire"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/cursorwire"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/jsjson"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/tidwall/gjson"
@@ -30,10 +31,11 @@ type reasoningReplay struct {
 	allTurns, toolCalls bool
 }
 
-// buildInput replays native history, or reconstructs assistant text and
-// computer items at the Responses server boundary, before repairing orphan
-// tools and hoisting messages wedged inside tool batches.
-func buildInput(raw []json.RawMessage, model *registry.NeoPiModel, reconstructAssistantHistory bool, replay reasoningReplay) []json.RawMessage {
+// buildInput replays native history, or reconstructs it at the Responses or
+// chat server boundary (ctx.ReconstructAssistantHistory, ctx.ChatServerHistory),
+// before repairing orphan tools and hoisting messages wedged inside tool
+// batches.
+func buildInput(raw []json.RawMessage, model *registry.NeoPiModel, ctx Context, replay reasoningReplay) []json.RawMessage {
 	compat := model.Compat
 	if compat.FilterReasoningHistory {
 		filtered := raw[:0:0]
@@ -44,15 +46,55 @@ func buildInput(raw []json.RawMessage, model *registry.NeoPiModel, reconstructAs
 		}
 		raw = filtered
 	}
+	if ctx.ReconstructAssistantHistory {
+		// The server's parse and transformMessages' first pass see the
+		// client's items before any replay sanitizing does.
+		raw = dropMalformedGatewayCalls(parseGatewayCallArguments(raw))
+	}
 	items := codexwire.SanitizeHistoryReplay(raw, compat.SupportsImageDetailOriginal)
-	if reconstructAssistantHistory {
-		items = reconstructGatewayHistory(items, model)
+	if ctx.ReconstructAssistantHistory {
+		items = reconstructGatewayHistory(items, model, ctx.ChatServerHistory)
 	}
 	items = adaptReplayItems(items, model.SupportsComputerUse)
 	items = ensureRequiredReasoningReplay(items, replay)
 	items = repairOrphanToolOutputs(items)
 	items = repairOrphanToolCalls(items)
 	return hoistInterleavedToolBatchMessages(items)
+}
+
+// parseGatewayCallArguments is the server's function-call parse as the
+// provider re-serializes it (stringifyJson of the parsed arguments): absent
+// or null arguments are {}, a JSON value that is no object is {}, and an
+// object is restated in JSON.stringify form. Arguments that are not JSON,
+// which the server rejects, are left as sent.
+func parseGatewayCallArguments(items []json.RawMessage) []json.RawMessage {
+	out, cloned := items, false
+	for index, raw := range items {
+		if gjson.GetBytes(raw, "type").String() != "function_call" {
+			continue
+		}
+		arguments := "{}"
+		if args := gjson.GetBytes(raw, "arguments"); args.Exists() && args.Type != gjson.Null {
+			if args.Type != gjson.String || !gjson.Valid(args.String()) {
+				continue
+			}
+			if parsed := gjson.Parse(args.String()); parsed.IsObject() {
+				arguments = string(jsjson.Normalize([]byte(parsed.Raw)))
+			}
+			if arguments == args.String() {
+				continue
+			}
+		}
+		rewritten, err := sjson.SetBytes(raw, "arguments", arguments)
+		if err != nil {
+			continue
+		}
+		if !cloned {
+			out, cloned = slices.Clone(items), true
+		}
+		out[index] = rewritten
+	}
+	return out
 }
 
 // ensureRequiredReasoningReplay is ensureRequiredResponsesReasoningReplay:
@@ -379,7 +421,7 @@ func gatewayCallName(item gjson.Result) gjson.Result {
 func dropMalformedGatewayCalls(items []json.RawMessage) []json.RawMessage {
 	malformed := func(item gjson.Result) bool {
 		name := gatewayCallName(item)
-		return strings.TrimSpace(item.Get("call_id").String()) == "" || name.Type != gjson.String || !gatewayToolCallName.MatchString(name.String())
+		return jsBlank(item.Get("call_id").String()) || name.Type != gjson.String || !gatewayToolCallName.MatchString(name.String())
 	}
 	found := false
 	for _, raw := range items {
@@ -446,8 +488,9 @@ func retargetCallID(id string) string {
 // retargetGatewayCallIDs is transformMessages' first-pass id normalization
 // toward another provider's target: each call takes its retargeted id, and a
 // later result for it follows, matched by its exact id or, for a composite
-// result, by the call component of a Responses-family call.
-func retargetGatewayCallIDs(items []json.RawMessage) []json.RawMessage {
+// result of a Responses-family call (not a chat-route one), by its call
+// component.
+func retargetGatewayCallIDs(items []json.RawMessage, chatOrigin bool) []json.RawMessage {
 	out := slices.Clone(items)
 	exact := map[string]string{}
 	byComponent := map[string]string{}
@@ -467,7 +510,9 @@ func retargetGatewayCallIDs(items []json.RawMessage) []json.RawMessage {
 				exact[id] = normalized
 				out[index] = withCallID(raw, normalized)
 			}
-			byComponent[component(id)] = normalized
+			if !chatOrigin {
+				byComponent[component(id)] = normalized
+			}
 		case toolOutputKind(kind) != "":
 			normalized, ok := exact[id]
 			if !ok && strings.Contains(id, "|") {
@@ -501,13 +546,15 @@ const (
 // result answering no call becomes a stale-tool-result user note, or nothing
 // when a call still awaits its result or the note would be empty; a result
 // outside its call's window is dropped where it stands.
-func reconstructGatewayHistory(items []json.RawMessage, model *registry.NeoPiModel) []json.RawMessage {
+func reconstructGatewayHistory(items []json.RawMessage, model *registry.NeoPiModel, chatOrigin bool) []json.RawMessage {
 	computerUse := model.SupportsComputerUse
-	items = dropMalformedGatewayCalls(items)
-	if model.Provider != gatewayTurnProvider || model.API != gatewayTurnAPI {
-		items = retargetGatewayCallIDs(items)
+	if chatOrigin || model.Provider != gatewayTurnProvider || model.API != gatewayTurnAPI {
+		items = retargetGatewayCallIDs(items, chatOrigin)
 	}
-	components := gatewayCallComponents(items)
+	components := map[string]bool{}
+	if !chatOrigin {
+		components = gatewayCallComponents(items)
+	}
 	items = deduplicateGatewayCallIDs(items, components)
 	type call struct {
 		id, key, kind string
@@ -531,10 +578,10 @@ func reconstructGatewayHistory(items []json.RawMessage, model *registry.NeoPiMod
 			resolved[c.key] = true
 			if later := laterToolResult(items, start, c.key, components, consumed); later >= 0 {
 				consumed[later] = true
-				out = append(out, encodeGatewayResult(c.kind, gjson.ParseBytes(items[later]), "", computerUse))
+				out = append(out, encodeGatewayResult(c.kind, gjson.ParseBytes(items[later]), "", model))
 				continue
 			}
-			out = append(out, encodeGatewayResult(c.kind, gjson.Result{}, c.id, computerUse))
+			out = append(out, encodeGatewayResult(c.kind, gjson.Result{}, c.id, model))
 		}
 		pending = nil
 	}
@@ -573,7 +620,7 @@ func reconstructGatewayHistory(items []json.RawMessage, model *registry.NeoPiMod
 			switch {
 			case answers != "":
 				resolved[key] = true
-				out = append(out, encodeGatewayResult(answers, item, "", computerUse))
+				out = append(out, encodeGatewayResult(answers, item, "", model))
 			case kinds[key] == "" && !waiting:
 				if note := staleToolResult(item, id); note != nil {
 					out = append(out, note)
@@ -686,10 +733,12 @@ func encodeGatewayCall(kind string, call gjson.Result, raw json.RawMessage, comp
 // a note carrying it, whatever call it answers; with it, a screenshot
 // answering a computer call goes natively and one answering a function call
 // as an empty function output; any other result of a computer call is the
-// failed-before-a-screenshot note (an orphan note without computer use). A
-// zero result is transformMessages' synthetic "No result provided" for the
-// call syntheticID.
-func encodeGatewayResult(callKind string, result gjson.Result, syntheticID string, computerUse bool) json.RawMessage {
+// failed-before-a-screenshot note (an orphan note without computer use); a
+// function result is its encoded content. A zero result is
+// transformMessages' synthetic "No result provided" for the call
+// syntheticID.
+func encodeGatewayResult(callKind string, result gjson.Result, syntheticID string, model *registry.NeoPiModel) json.RawMessage {
+	computerUse := model.SupportsComputerUse
 	id := syntheticID
 	screenshot := false
 	if result.Exists() {
@@ -718,24 +767,95 @@ func encodeGatewayResult(callKind string, result gjson.Result, syntheticID strin
 	case callKind == "computer":
 		text := noResultProvided
 		if result.Exists() {
-			text = truncateOutputNote(strings.Join(functionOutputTexts(result.Get("output")), "\n"))
+			_, text = encodeToolOutput(functionOutputBlocks(result.Get("output")), model)
+			text = truncateOutputNote(text)
 		}
 		if computerUse {
 			return assistantNote(fmt.Sprintf("[Computer tool failed before a screenshot was produced; call_id=%s]: %s", id, text))
 		}
 		return assistantNote(fmt.Sprintf("[Orphan computer result; call_id=%s]: %s", id, text))
-	case screenshot || !result.Exists():
-		output := ""
-		if !result.Exists() {
-			output = noResultProvided
-		}
-		return jsjson.Object(
-			jsjson.Field{Name: "type", Value: jsjson.Marshal("function_call_output")},
-			jsjson.Field{Name: "call_id", Value: jsjson.Marshal(id)},
-			jsjson.Field{Name: "output", Value: jsjson.Marshal(output)},
-		)
 	}
-	return withCallID(json.RawMessage(result.Raw), id)
+	var output json.RawMessage
+	switch {
+	case !result.Exists():
+		output = jsjson.Marshal(noResultProvided)
+	case screenshot:
+		output = jsjson.Marshal("")
+	default:
+		output, _ = encodeToolOutput(functionOutputBlocks(result.Get("output")), model)
+	}
+	return jsjson.Object(
+		jsjson.Field{Name: "type", Value: jsjson.Marshal("function_call_output")},
+		jsjson.Field{Name: "call_id", Value: jsjson.Marshal(id)},
+		jsjson.Field{Name: "output", Value: output},
+	)
+}
+
+// toolBlock is one block of a tool result's content: text, or an image as a
+// decoded data URI, a URL reference or an OpenAI file id.
+type toolBlock struct {
+	text                        string
+	image                       bool
+	data, mimeType, url, fileID string
+	detail                      string
+}
+
+// encodeToolOutput is encodeResponsesToolResultOutput: an image-capable
+// model receives the ordered content array when the result has images; any
+// other result is the text form (images replaced by the vision placeholder,
+// or noted as attached when there is no text). outputText is the text form.
+func encodeToolOutput(blocks []toolBlock, model *registry.NeoPiModel) (output json.RawMessage, outputText string) {
+	supportsImages := slices.Contains(model.Input, "image")
+	var texts []string
+	hasImages := false
+	for _, block := range blocks {
+		if block.image {
+			hasImages = true
+		} else {
+			texts = append(texts, block.text)
+		}
+	}
+	text := strings.Join(texts, "\n")
+	switch {
+	case hasImages && !supportsImages:
+		parts := []string{}
+		if text != "" {
+			parts = append(parts, text)
+		}
+		outputText = strings.Join(append(parts, nonVisionImagePlaceholder), "\n")
+	case text != "":
+		outputText = text
+	case hasImages:
+		outputText = "(see attached image)"
+	}
+	if !hasImages || !supportsImages {
+		return jsjson.Marshal(outputText), outputText
+	}
+	content := make([]json.RawMessage, 0, len(blocks))
+	for _, block := range blocks {
+		if !block.image {
+			content = append(content, jsjson.Object(
+				jsjson.Field{Name: "type", Value: jsjson.Marshal("input_text")},
+				jsjson.Field{Name: "text", Value: jsjson.Marshal(block.text)},
+			))
+			continue
+		}
+		detail := block.detail
+		if detail == "" || detail == "original" && !model.Compat.SupportsImageDetailOriginal {
+			detail = "auto"
+		}
+		fields := []jsjson.Field{{Name: "type", Value: jsjson.Marshal("input_image")}, {Name: "detail", Value: jsjson.Marshal(detail)}}
+		switch {
+		case block.fileID != "":
+			fields = append(fields, jsjson.Field{Name: "file_id", Value: jsjson.Marshal(block.fileID)})
+		case block.url != "":
+			fields = append(fields, jsjson.Field{Name: "image_url", Value: jsjson.Marshal(block.url)})
+		default:
+			fields = append(fields, jsjson.Field{Name: "image_url", Value: jsjson.Marshal("data:" + block.mimeType + ";base64," + block.data)})
+		}
+		content = append(content, jsjson.Object(fields...))
+	}
+	return jsjson.Marshal(content), outputText
 }
 
 // truncateOutputNote caps a note's tool output at orphanOutputLimit UTF-16
@@ -747,39 +867,73 @@ func truncateOutputNote(text string) string {
 	return text
 }
 
-// functionOutputTexts is the text parts functionOutputContent reads from a
-// tool output: a string whole; an array's input_text blocks each, with
-// output_text, text and refusal blocks run together between them.
-func functionOutputTexts(value gjson.Result) []string {
-	switch {
-	case value.Type == gjson.String:
-		return []string{value.String()}
-	case !value.IsArray():
-		return []string{""}
+// functionOutputBlocks is functionOutputContent: a string output is one text
+// block; an array's input_text blocks each become one, output_text, text and
+// refusal blocks run together between them, and input_image blocks become
+// images (a decoded data URI, else a URL reference, else an OpenAI file);
+// anything else yields one empty text block.
+func functionOutputBlocks(value gjson.Result) []toolBlock {
+	if value.Type == gjson.String {
+		return []toolBlock{{text: value.String()}}
 	}
-	var parts []string
+	var blocks []toolBlock
 	legacy := ""
+	flush := func() {
+		if legacy != "" {
+			blocks, legacy = append(blocks, toolBlock{text: legacy}), ""
+		}
+	}
 	for _, block := range value.Array() {
 		switch block.Get("type").String() {
 		case "input_text":
-			if legacy != "" {
-				parts, legacy = append(parts, legacy), ""
-			}
+			flush()
 			if text := block.Get("text"); text.Type == gjson.String {
-				parts = append(parts, text.String())
+				blocks = append(blocks, toolBlock{text: text.String()})
 			}
 		case "output_text", "text":
-			legacy += block.Get("text").String()
-		case "refusal":
-			if refusal := block.Get("refusal").String(); refusal != "" {
-				legacy += "[refusal: " + refusal + "]"
+			if text := block.Get("text"); text.Type == gjson.String {
+				legacy += text.String()
 			}
+		case "refusal":
+			if refusal := block.Get("refusal"); refusal.Type == gjson.String && refusal.String() != "" {
+				legacy += "[refusal: " + refusal.String() + "]"
+			}
+		case "input_image":
+			flush()
+			image := toolBlock{image: true}
+			switch detail := block.Get("detail").String(); detail {
+			case "auto", "low", "high", "original":
+				image.detail = detail
+			}
+			url := block.Get("image_url").String()
+			if data, mimeType, ok := cursorwire.DecodeDataURI(url); ok {
+				image.data, image.mimeType = data, mimeType
+			} else if url != "" {
+				image.url = url
+			} else if fileID := block.Get("file_id").String(); fileID != "" {
+				image.fileID = fileID
+			} else {
+				continue
+			}
+			blocks = append(blocks, image)
 		}
 	}
-	if legacy != "" {
-		parts = append(parts, legacy)
+	flush()
+	if len(blocks) == 0 {
+		return []toolBlock{{}}
 	}
-	return parts
+	return blocks
+}
+
+// jsBlank is `text.trim().length === 0` under JavaScript's whitespace set.
+func jsBlank(text string) bool {
+	return strings.TrimFunc(text, func(r rune) bool {
+		switch r {
+		case '\t', '\n', '\v', '\f', '\r', ' ', 0xA0, 0x1680, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000, 0xFEFF:
+			return true
+		}
+		return r >= 0x2000 && r <= 0x200A
+	}) == ""
 }
 
 // staleToolResult is the stale-tool-result user note for a result answering
@@ -790,9 +944,9 @@ func staleToolResult(output gjson.Result, id string) json.RawMessage {
 		return nil
 	}
 	var text []string
-	for _, part := range functionOutputTexts(output.Get("output")) {
-		if strings.TrimSpace(part) != "" {
-			text = append(text, part)
+	for _, block := range functionOutputBlocks(output.Get("output")) {
+		if !block.image && !jsBlank(block.text) {
+			text = append(text, block.text)
 		}
 	}
 	if len(text) == 0 {

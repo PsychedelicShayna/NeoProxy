@@ -98,6 +98,7 @@ func (e *XAIExecutor) shapeXaiNeoPi(ctx context.Context, auth *cliproxyauth.Auth
 	conversation, options := openaiwire.FromResponses(body, model)
 	restoreNeoPiSourceIntent(from, originalPayload, req.Model, &conversation, &options)
 	conversation.ReconstructAssistantHistory = true
+	conversation.ChatServerHistory = from != sdktranslator.FormatOpenAIResponse
 	conversation.NativeUserHistory = from == sdktranslator.FormatOpenAIResponse
 	options.SessionID = xaiNeoPiSessionID(req, opts)
 	responseFormat := cliproxyexecutor.ResponseFormatOrSource(opts)

@@ -30,6 +30,10 @@ type Context struct {
 	// assistant messages become completed output_text items rather than native
 	// replay. Set after FromResponses; false preserves native replay semantics.
 	ReconstructAssistantHistory bool
+	// ChatServerHistory marks reconstructed history from the chat server
+	// route, whose assistant turns are Chat Completions turns (opaque call
+	// ids). Set with ReconstructAssistantHistory for a non-Responses client.
+	ChatServerHistory bool
 	// NativeUserHistory preserves user/developer image references replayed from
 	// a Responses provider payload, bypassing the constructed-content vision
 	// guard. Set after FromResponses only for native Responses source history.
@@ -268,7 +272,7 @@ func BuildResponses(model *registry.NeoPiModel, ctx Context, opts Options) json.
 	// replay reconstruction only when it also takes synthetic reasoning.
 	reasoningEnabled := resolveReasoningPolicy(model, opts, opts.ToolChoice, false).enabled
 	canReconstruct := !compat.FilterReasoningHistory || compat.AllowsSyntheticReasoningContentForToolCalls
-	input = buildInput(input, model, ctx.ReconstructAssistantHistory, reasoningReplay{
+	input = buildInput(input, model, ctx, reasoningReplay{
 		allTurns:  reasoningEnabled && compat.RequiresReasoningContentForAllAssistantTurns && canReconstruct,
 		toolCalls: reasoningEnabled && compat.RequiresReasoningContentForToolCalls && canReconstruct,
 	})

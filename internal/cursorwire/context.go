@@ -314,6 +314,10 @@ func pushToolResultMessages(messages []Message, content gjson.Result, toolCallID
 	return messages
 }
 
+// DecodeDataURI is decodeDataUri: a data: URI's base64 payload and media
+// type; ok is false for any other URL.
+func DecodeDataURI(url string) (data, mimeType string, ok bool) { return decodeDataURI(url) }
+
 // decodeDataURI is decodeDataUri: base64 or percent-encoded data: URIs.
 func decodeDataURI(url string) (data, mimeType string, ok bool) {
 	if len(url) < 5 || !strings.EqualFold(url[:5], "data:") {
