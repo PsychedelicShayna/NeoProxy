@@ -91,6 +91,9 @@ var (
 	sakanaDiscovery        = newResponsesDiscovery(registry.ResponsesSakana, "")
 	abliterationDiscovery  = newResponsesDiscovery(registry.ResponsesAbliterate, "")
 	bedrockMantleDiscovery = newResponsesDiscovery(registry.ResponsesBedrockMantle, "")
+	// openaiDiscovery lists an OpenAI Platform key's `/v1/models` and keeps the
+	// whole known catalog beside every announced id.
+	openaiDiscovery = newResponsesDiscovery(registry.ResponsesOpenAI, "openai")
 	// googleDiscovery lists GET /v1beta/models; NeoPi keeps its bundled rows and
 	// overlays the listing, so its bundled catalog stays authoritative.
 	googleDiscovery = &neoPiDiscovery{provider: "gemini", ttl: 2 * time.Hour, retry: 5 * time.Minute, timeout: 0,
@@ -107,7 +110,7 @@ var (
 	// entitlement), so a listing stays fresh only until the next sweep; the
 	// fetch sets no timeout.
 	factoryDroidDiscovery = &neoPiDiscovery{provider: "factory-droid", ttl: neoPiDiscoverySweepEvery, retry: 5 * time.Minute,
-		bundled: executor.FactoryDroidSeedModels, fetch: executor.FetchFactoryDroidModels, scope: factoryDroidDiscoveryScope,
+		bundled: executor.FactoryDroidKnownModels, fetch: executor.FetchFactoryDroidModels, scope: factoryDroidDiscoveryScope,
 		entries: map[string]*neoPiDiscoveryEntry{}}
 	// githubCopilotDiscovery lists GET /models on the account's Copilot
 	// endpoint: NeoPi's model manager default 2h cache TTL; the plan endpoint
@@ -121,7 +124,7 @@ var (
 		bundled: neoPiStaticSeed(registry.GitLabDuoAgentSeedModels), fetch: executor.FetchGitLabDuoAgentModels, scope: gitlabDuoAgentDiscoveryScope,
 		entries: map[string]*neoPiDiscoveryEntry{}}
 
-	neoPiDiscoveries = []*neoPiDiscovery{kimiDiscovery, devinDiscovery, cursorDiscovery, googleDiscovery, umansDiscovery, museCodeDiscovery, metaAPIKeyDiscovery, sakanaDiscovery, abliterationDiscovery, bedrockMantleDiscovery, factoryDroidDiscovery, githubCopilotDiscovery, gitlabDuoAgentDiscovery}
+	neoPiDiscoveries = []*neoPiDiscovery{kimiDiscovery, devinDiscovery, cursorDiscovery, googleDiscovery, umansDiscovery, museCodeDiscovery, metaAPIKeyDiscovery, sakanaDiscovery, abliterationDiscovery, bedrockMantleDiscovery, openaiDiscovery, factoryDroidDiscovery, githubCopilotDiscovery, gitlabDuoAgentDiscovery}
 )
 
 // factoryDroidDiscoveryScope is the account scope NeoPi namespaces a Factory
@@ -161,7 +164,10 @@ func newResponsesDiscovery(neoPiProvider, provider string) *neoPiDiscovery {
 		match: func(a *coreauth.Auth) bool { return executor.ResponsesProviderOfAuth(a) == neoPiProvider },
 		bundled: func(*coreauth.Auth) []*ModelInfo {
 			owner, modelType := "meta", "meta"
-			if provider == "" {
+			switch {
+			case neoPiProvider == registry.ResponsesOpenAI:
+				owner, modelType = "openai", "openai"
+			case provider == "":
 				owner, modelType = neoPiProvider, "openai-compatibility"
 			}
 			return registry.ResponsesModels(neoPiProvider, owner, modelType, nil)
@@ -176,7 +182,7 @@ func (d *neoPiDiscovery) models(a *coreauth.Auth, now time.Time) ([]*ModelInfo, 
 	defer d.mu.Unlock()
 	entry := d.entries[a.ID]
 	if entry == nil || entry.scope != d.scopeOf(a) {
-		return d.bundled(a), true
+		return liveRefreshed(d.bundled(a)), true
 	}
 	// A successful empty listing stands for this cycle but, as in NeoPi's
 	// model manager, is not cached as authoritative: it retries after d.retry.
@@ -188,25 +194,64 @@ func (d *neoPiDiscovery) models(a *coreauth.Auth, now time.Time) ([]*ModelInfo, 
 	backingOff := !entry.failedAt.IsZero() && now.Sub(entry.failedAt) < d.retry
 	stale := !fresh && !backingOff && !entry.inFlight
 	if entry.models == nil {
-		return d.bundled(a), stale
+		return liveRefreshed(d.bundled(a)), stale
 	}
+	// The served roster is the union of the listing and the known catalog: a
+	// known model the listing leaves out (pulled from discoverability, never
+	// announced, or not entitled to this account) stays offered, after the
+	// listed rows. An account that cannot serve it learns so through the
+	// conductor's per-account model cooldown on its model-not-found answer.
+	// Every row takes its provider's live values where the bundled catalog,
+	// not the listing, supplied them.
 	out := make([]*ModelInfo, 0, len(entry.models))
-	for _, model := range entry.models {
-		clone := *model
-		clone.NeoPi = model.NeoPi.Clone()
-		out = append(out, &clone)
+	listed := make(map[string]bool, len(entry.models))
+	for _, model := range liveRefreshed(entry.models) {
+		out = append(out, model)
+		listed[model.ID] = true
+	}
+	for _, model := range liveRefreshed(d.bundled(a)) {
+		if !listed[model.ID] {
+			out = append(out, model)
+		}
 	}
 	return out, stale
 }
 
+// liveRefreshed returns copies of models refreshed with their own provider's
+// live models.dev limits and prices wherever the bundled catalog supplied
+// them (listing > live > bundled).
+func liveRefreshed(models []*ModelInfo) []*ModelInfo {
+	out := make([]*ModelInfo, len(models))
+	for i, model := range models {
+		clone := *model
+		clone.NeoPi = model.NeoPi.Clone()
+		registry.RefreshFromLiveReference(&clone)
+		out[i] = &clone
+	}
+	return out
+}
+
 // registerNeoPiDiscovered returns a's models for registration, queueing a
-// fetch when its listing is stale.
+// fetch when its listing is stale. Limits and prices neither the listing nor
+// the known catalog supplies are filled from the live models.dev reference.
 func (s *Service) registerNeoPiDiscovered(d *neoPiDiscovery, a *coreauth.Auth) []*ModelInfo {
 	models, stale := d.models(a, time.Now())
 	if stale {
 		s.queueNeoPiDiscovery(d, a)
 	}
-	return models
+	return enrichWithLiveReferences(models)
+}
+
+// enrichWithLiveReferences returns copies of models with what their own
+// sources left unknown filled from the live reference.
+func enrichWithLiveReferences(models []*ModelInfo) []*ModelInfo {
+	out := make([]*ModelInfo, len(models))
+	for i, model := range models {
+		clone := *model
+		registry.EnrichWithLiveReference(&clone)
+		out[i] = &clone
+	}
+	return out
 }
 
 // queueNeoPiDiscovery fetches a's listing in the background unless a fetch
@@ -292,12 +337,14 @@ func forgetNeoPiDiscovery(id string) {
 func (s *Service) runNeoPiDiscovery(ctx context.Context) {
 	ticker := time.NewTicker(neoPiDiscoverySweepEvery)
 	defer ticker.Stop()
+	s.refreshLiveModelReferences(ctx)
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
 		}
+		s.refreshLiveModelReferences(ctx)
 		if s.coreManager == nil {
 			continue
 		}

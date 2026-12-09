@@ -96,7 +96,7 @@ func (e *XAIExecutor) shapeXaiNeoPi(ctx context.Context, auth *cliproxyauth.Auth
 	ctx = helps.WithPayloadFinalizer(ctx, helps.NewPayloadFinalizer(e.cfg, e.Identifier(), baseModel, to.String(), "", originalTranslated, req, opts))
 	token, _ := xaiCreds(auth)
 	conversation, options := openaiwire.FromResponses(body, model)
-	restoreNeoPiSourceIntent(from, originalPayload, &conversation, &options)
+	restoreNeoPiSourceIntent(from, originalPayload, req.Model, &conversation, &options)
 	conversation.ReconstructAssistantHistory = true
 	conversation.NativeUserHistory = from == sdktranslator.FormatOpenAIResponse
 	options.SessionID = xaiNeoPiSessionID(req, opts)

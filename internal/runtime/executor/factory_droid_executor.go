@@ -710,17 +710,17 @@ func FetchFactoryDroidModels(ctx context.Context, cfg *config.Config, auth *clip
 	return models, nil
 }
 
-// FactoryDroidSeedModels is factoryDroidSeedModels for one account: the
-// registry narrowed offline for the credential's scope, served until
-// discovery answers.
-func FactoryDroidSeedModels(auth *cliproxyauth.Auth) []*registry.ModelInfo {
+// FactoryDroidKnownModels is the known catalog for one account: the registry
+// its credential's region can route, served until discovery answers and
+// unioned with the listing after.
+func FactoryDroidKnownModels(auth *cliproxyauth.Auth) []*registry.ModelInfo {
 	scope := registry.FactoryDroidScope{}
 	if auth != nil {
 		if credential, ok := factorydroid.RecordCredential(auth.Metadata); ok {
 			scope = registry.FactoryDroidScope{Region: credential.Region, InferenceRegion: credential.InferenceRegion, OrgID: credential.OrgID}
 		}
 	}
-	rows := registry.FactoryDroidSeedModels(scope)
+	rows := registry.FactoryDroidKnownModels(scope)
 	models := make([]*registry.ModelInfo, 0, len(rows))
 	for _, row := range rows {
 		models = append(models, registry.FactoryDroidModelInfo(row))

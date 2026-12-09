@@ -73,13 +73,13 @@ func XaiOAuthModels(listed []string) []*ModelInfo {
 			filtered = append(filtered, id)
 		}
 	}
+	// The known catalog stays even when the roster omits it or is empty: a
+	// listing that forgets a model does not make it unservable.
 	var out []*ModelInfo
 	curatedIDs := map[string]bool{}
 	for i := range curated {
 		curatedIDs[curated[i].ID] = true
-		if len(filtered) > 0 {
-			out = append(out, curated[i].xaiModelInfo())
-		}
+		out = append(out, curated[i].xaiModelInfo())
 	}
 	for _, id := range filtered {
 		if !curatedIDs[id] {

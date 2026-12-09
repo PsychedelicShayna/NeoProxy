@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/api"
@@ -236,7 +237,19 @@ func (s *Service) Run(ctx context.Context) error {
 	if !homeEnabled {
 		go s.runAntigravityModelRefresh(ctx)
 		go s.runXAIModelDiscovery(ctx)
-		go s.runNeoPiDiscovery(ctx)
+		// The sweep reads the live catalog state; Run does not return while it
+		// still runs.
+		sweepCtx, stopSweep := context.WithCancel(ctx)
+		var sweep sync.WaitGroup
+		sweep.Add(1)
+		go func() {
+			defer sweep.Done()
+			s.runNeoPiDiscovery(sweepCtx)
+		}()
+		defer func() {
+			stopSweep()
+			sweep.Wait()
+		}()
 		go s.runClaudeModelDiscovery(ctx)
 		go s.runCodexModelDiscovery(ctx)
 	}

@@ -175,6 +175,10 @@ func MergeStreamUsageDetail(existing, update usage.Detail) usage.Detail {
 	if merged.CacheCreationTokens == 0 && existing.CacheCreationTokens > 0 {
 		merged.CacheCreationTokens = existing.CacheCreationTokens
 	}
+	if !merged.CacheCreationTTL && existing.CacheCreationTTL {
+		merged.CacheCreationTTL, merged.CacheCreation5mTokens, merged.CacheCreation1hTokens =
+			true, existing.CacheCreation5mTokens, existing.CacheCreation1hTokens
+	}
 	if merged.OutputTokens == 0 && existing.OutputTokens > 0 {
 		merged.OutputTokens = existing.OutputTokens
 	}

@@ -80,7 +80,7 @@ func xaiDiscoveredModels(a *coreauth.Auth, now time.Time) ([]*ModelInfo, bool) {
 			// No curated fallback: the chat-proxy's set differs from the API's.
 			return nil, stale
 		}
-		return grokBuildModelInfos(listed), stale
+		return enrichWithLiveReferences(grokBuildModelInfos(listed)), stale
 	}
 	// xai follows NeoPi's catalogs: xai-oauth curates its seed over the roster;
 	// the paid xai provider keeps its bundle and adds unknown roster ids. The
@@ -92,10 +92,12 @@ func xaiDiscoveredModels(a *coreauth.Auth, now time.Time) ([]*ModelInfo, bool) {
 			ids = append(ids, m.ID)
 		}
 	}
+	// Ids the catalog has not caught up with take their limits and prices
+	// from the live models.dev reference.
 	if a.AuthKind() == coreauth.AuthKindAPIKey {
-		return registry.WithXAIBuiltins(registry.XaiAPIKeyModels(ids)), stale
+		return enrichWithLiveReferences(registry.WithXAIBuiltins(registry.XaiAPIKeyModels(ids))), stale
 	}
-	return registry.WithXAIBuiltins(registry.XaiOAuthModels(ids)), stale
+	return enrichWithLiveReferences(registry.WithXAIBuiltins(registry.XaiOAuthModels(ids))), stale
 }
 
 // grokBuildModelInfos maps a chat-proxy listing onto model metadata. Known ids

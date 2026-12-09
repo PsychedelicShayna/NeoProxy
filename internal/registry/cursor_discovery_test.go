@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/cursorwire"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/neopicatalog"
 )
 
@@ -70,11 +71,33 @@ func TestCursorRosterMatchesNeoPi(t *testing.T) {
 			if ok != (scenario.Discovered != nil) {
 				t.Fatalf("discovery succeeded = %v, want %v", ok, scenario.Discovered != nil)
 			}
+			// The proxy's roster is the union of NeoPi's and every announced
+			// model the account is entitled to none of: NeoPi's rows keep
+			// their order, and each extra row is an announced model.
+			announced := map[string]bool{}
+			if available := decodeCursorUnary[cursorwire.AvailableModelsResponse](responses.Available); available != nil && responses.Usable != nil {
+				announced = cursorRichCatalogIDs(available.Models)
+			}
+			union := func(got, want []string) []string {
+				known := map[string]bool{}
+				for _, id := range want {
+					known[id] = true
+				}
+				var kept []string
+				for _, id := range got {
+					if known[id] {
+						kept = append(kept, id)
+					} else if !announced[id] {
+						t.Errorf("extra row %s is no announced model", id)
+					}
+				}
+				return kept
+			}
 			var ids []string
 			for _, spec := range discovered {
 				ids = append(ids, spec.ID)
 			}
-			if !slices.Equal(ids, scenario.Discovered) {
+			if ids = union(ids, scenario.Discovered); !slices.Equal(ids, scenario.Discovered) {
 				t.Errorf("discovered order:\n got %v\nwant %v", ids, scenario.Discovered)
 			}
 
@@ -95,7 +118,7 @@ func TestCursorRosterMatchesNeoPi(t *testing.T) {
 				gotIDs = append(gotIDs, spec.ID)
 				got[spec.ID] = specRecordJSON(t, spec)
 			}
-			if !slices.Equal(gotIDs, wantIDs) {
+			if gotIDs = union(gotIDs, wantIDs); !slices.Equal(gotIDs, wantIDs) {
 				t.Errorf("roster order:\n got %v\nwant %v", gotIDs, wantIDs)
 			}
 			mismatches := 0

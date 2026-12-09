@@ -186,7 +186,7 @@ func (s *Service) registerModelsForAuthWithConfigAndCache(ctx context.Context, c
 			break
 		}
 
-		models = s.codexModelsForAuth(cfg, a, time.Now())
+		models = enrichWithLiveReferences(s.codexModelsForAuth(cfg, a, time.Now()))
 		models = applyExcludedModels(models, excluded)
 	case "kimi":
 		models = applyExcludedModels(s.registerNeoPiDiscovered(kimiDiscovery, a), excluded)

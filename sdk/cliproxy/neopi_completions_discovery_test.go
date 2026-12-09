@@ -35,9 +35,8 @@ func TestNeoPiCompletionsDiscoveryRequests(t *testing.T) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 	}))
 	defer unavailable.Close()
-	previousModelsDev := neoPiModelsDevURL
-	neoPiModelsDevURL = unavailable.URL
-	defer func() { neoPiModelsDevURL = previousModelsDev }()
+	previousModelsDev := setNeoPiModelsDevURL(unavailable.URL)
+	defer setNeoPiModelsDevURL(previousModelsDev)
 	raw, err := os.ReadFile("../../internal/registry/testdata/neopi_completions_discovery.json.gz")
 	if err != nil {
 		t.Fatal(err)

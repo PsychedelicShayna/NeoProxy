@@ -430,6 +430,12 @@ func (s *Service) registerExecutorForAuth(a *coreauth.Auth, forceReplace bool) {
 		s.coreManager.RegisterExecutor(executor.NewGitLabDuoAgentExecutor(cfg))
 	case "meta":
 		s.coreManager.RegisterExecutor(executor.NewNeoPiResponsesExecutor("meta", cfg))
+	case "openai":
+		// NeoPi's gateway serves its first-party OpenAI provider through
+		// streamSimple, the previous_response_id chain included.
+		openai := executor.NewNeoPiResponsesExecutor("openai", cfg)
+		openai.StreamSimple = true
+		s.coreManager.RegisterExecutor(openai)
 	case "cursor":
 		s.coreManager.RegisterExecutor(executor.NewCursorExecutor(cfg))
 	case "nous-portal":

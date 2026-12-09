@@ -152,7 +152,7 @@ func TestDescribeMapsEveryProvider(t *testing.T) {
 		{"13", "xai-oauth", KindSubscription, "xai", "xai@example.test", "", true, ""},
 		{"14", "kimi-code", KindSubscription, "kimi", "NeoPi credential 14", "", true, ""},
 		{"15", "devin", KindSubscription, "devin", "NeoPi credential 15", "", true, ""},
-		{"16", "openai", KindAPIKey, "codex", "…0000", "", false, "TLS"},
+		{"16", "openai", KindAPIKey, "openai", "…0000", "", false, "TLS"},
 		{"17", "nvidia", KindAPIKey, "nvidia", "…1717", "", true, ""},
 		{"18", "vercel-ai-gateway", KindAPIKey, "vercel-ai-gateway", "…1818", "", true, ""},
 		{"19", "marineris", KindAPIKey, "marineris", "…1919", "", true, ""},

@@ -47,6 +47,9 @@ func claudeDiscoveryCredential(cfg *config.Config, a *coreauth.Auth) (token, bas
 
 // NeoPi merges Anthropic's live roster with its bundled models; a successful
 // empty response is not an authoritative removal of the bundled catalog.
+// Anthropic's listing states no limits, so every row takes Anthropic's live
+// models.dev limits over the bundled ones, and a row neither knows takes the
+// live reference's.
 func claudeModelInfos(listed []anthropicnpi.DiscoveredModel) []*ModelInfo {
 	models := registry.GetClaudeModels()
 	known := make(map[string]*ModelInfo, len(models)+len(listed))
@@ -62,9 +65,15 @@ func claudeModelInfos(listed []anthropicnpi.DiscoveredModel) []*ModelInfo {
 		known[model.ID] = info
 		models = append(models, info)
 	}
+	for _, model := range models {
+		registry.RefreshLimitsFromLiveReference(model, claudeLiveProvider)
+	}
 	sort.Slice(models, func(i, j int) bool { return models[i].ID < models[j].ID })
-	return models
+	return enrichWithLiveReferences(models)
 }
+
+// claudeLiveProvider is Anthropic's provider in the live models.dev catalog.
+const claudeLiveProvider = "anthropic"
 
 // Registration never blocks on an upstream socket. Each credential generation
 // has one cancellable probe; only that generation can update its cached roster.

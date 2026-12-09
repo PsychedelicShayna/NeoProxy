@@ -93,9 +93,21 @@ func (s *Service) codexModelsForAuth(cfg *config.Config, a *coreauth.Auth, now t
 		return registry.GetCodexModels()
 	}
 	// Registration applies user aliases and exclusions to its own snapshot.
+	// The roster is the union of the account's live listing and the known
+	// catalog: a known model the plan does not list stays offered, and the
+	// account learns it cannot serve it through the conductor's per-account
+	// model cooldown.
 	result := make([]*ModelInfo, 0, len(models))
+	listed := make(map[string]bool, len(models))
 	for _, model := range models {
-		result = append(result, model.Codex.ModelInfo())
+		info := model.Codex.ModelInfo()
+		result = append(result, info)
+		listed[info.ID] = true
+	}
+	for _, known := range registry.GetCodexModels() {
+		if !listed[known.ID] {
+			result = append(result, known)
+		}
 	}
 	return result
 }

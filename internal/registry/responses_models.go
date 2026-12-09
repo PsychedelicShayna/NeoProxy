@@ -29,6 +29,9 @@ const (
 	// on Amazon Bedrock's Responses endpoint, whose catalog base URL carries a
 	// `{region}` placeholder the transport resolves per request.
 	ResponsesBedrockMantle = "bedrock-mantle"
+	// ResponsesOpenAI is NeoPi's first-party `openai` provider: an OpenAI
+	// Platform API key on the official Responses endpoint.
+	ResponsesOpenAI = "openai"
 )
 
 // responsesNeoPiJSON is NeoPi's resolved catalogs for the Responses lane,
@@ -44,10 +47,32 @@ type responsesNeoPiExport struct {
 	Templates map[string]map[string]NeoPiModel `json:"templates"`
 }
 
+// responsesNeoPiTariffs reads each exported row's token tariff, which the
+// unexported cost field cannot take from JSON itself.
+type responsesNeoPiTariffs struct {
+	Seeds     map[string][]struct{ Cost NeoPiCost }          `json:"seeds"`
+	Templates map[string]map[string]struct{ Cost NeoPiCost } `json:"templates"`
+}
+
 var responsesNeoPiCatalogs = func() responsesNeoPiExport {
 	var export responsesNeoPiExport
+	var tariffs responsesNeoPiTariffs
 	if err := json.Unmarshal(responsesNeoPiJSON, &export); err != nil {
 		panic(fmt.Sprintf("registry: responses_neopi.json: %v", err))
+	}
+	if err := json.Unmarshal(responsesNeoPiJSON, &tariffs); err != nil {
+		panic(fmt.Sprintf("registry: responses_neopi.json tariffs: %v", err))
+	}
+	for provider, rows := range export.Seeds {
+		for i := range rows {
+			rows[i].cost = tariffs.Seeds[provider][i].Cost
+		}
+	}
+	for provider, templates := range export.Templates {
+		for category, row := range templates {
+			row.cost = tariffs.Templates[provider][category].Cost
+			templates[category] = row
+		}
 	}
 	return export
 }()
@@ -71,9 +96,12 @@ func ResponsesProviderBaseURL(provider string) string {
 
 // responsesAuthoritative is dynamicModelsAuthoritative: a successful roster
 // replaces the seed instead of extending it. Meta's PAYG manager keeps its
-// seed rows (ids "the bundle has not been regenerated with" included).
+// seed rows (ids "the bundle has not been regenerated with" included), and
+// OpenAI keeps its whole known catalog beside every id the API announces: a
+// model pulled from discoverability, or never announced, still exists at the
+// endpoint.
 func responsesAuthoritative(provider string) bool {
-	return provider != ResponsesMeta
+	return provider != ResponsesMeta && provider != ResponsesOpenAI
 }
 
 // IsResponsesExcluded is NeoPi's exclude-models rule for Meta: image, voice
@@ -189,9 +217,19 @@ func responsesDiscoveredRow(provider string, entry DiscoveredResponsesModel) *Ne
 		if entry.MaxCompletionTokens > 0 {
 			row.MaxTokens = entry.MaxCompletionTokens
 		}
+		row.provenance = responsesListingProvenance(entry)
 		return row
 	}
 	return responsesUnseededRow(provider, entry)
+}
+
+// responsesListingProvenance is what a Responses roster entry states itself:
+// its positive limits. Everything else (the reference's or template's
+// limits, and every price) is the bundled catalog's.
+func responsesListingProvenance(entry DiscoveredResponsesModel) *listingProvenance {
+	from := bundledProvenance
+	from.contextWindow, from.maxTokens = entry.ContextLength <= 0, entry.MaxCompletionTokens <= 0
+	return &from
 }
 
 // responsesUnseededRow is a roster id with no reference: fetchOpenAICompatibleModels'
@@ -202,7 +240,7 @@ func responsesUnseededRow(provider string, entry DiscoveredResponsesModel) *NeoP
 	if entry.Name != "" {
 		name = entry.Name
 	}
-	if provider == ResponsesBedrockMantle {
+	if provider == ResponsesBedrockMantle || provider == ResponsesOpenAI {
 		// mapWithBundledReference without a reference keeps the defaults, so
 		// buildModel's compat engine decides the row from its id alone.
 		row, err := neoPiBuildRow(provider, ResponsesProviderBaseURL(provider),
@@ -210,6 +248,17 @@ func responsesUnseededRow(provider string, entry DiscoveredResponsesModel) *NeoP
 		if err != nil {
 			return nil
 		}
+		// An id OpenAI announces before any catalog knows it keeps the limits
+		// the listing reports, so usage and context accounting use them.
+		if provider == ResponsesOpenAI {
+			if entry.ContextLength > 0 {
+				row.ContextWindow = entry.ContextLength
+			}
+			if entry.MaxCompletionTokens > 0 {
+				row.MaxTokens = entry.MaxCompletionTokens
+			}
+		}
+		row.provenance = responsesListingProvenance(entry)
 		return row
 	}
 	templates := responsesNeoPiCatalogs.Templates[provider]
@@ -235,6 +284,7 @@ func responsesUnseededRow(provider string, entry DiscoveredResponsesModel) *NeoP
 	row := template.Clone()
 	row.ID = entry.ID
 	row.Name = name
+	row.provenance = responsesListingProvenance(entry)
 	return row
 }
 

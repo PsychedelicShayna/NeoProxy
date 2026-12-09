@@ -10,6 +10,21 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+// SanitizeAssistantReplay is sanitizeOpenAIResponsesAssistantHistoryItemsForReplay
+// over raw output items, re-serialized in JSON.stringify form; nil when the
+// response has no replayable assistant output.
+func SanitizeAssistantReplay(raw []json.RawMessage, supportsImageDetailOriginal bool) []json.RawMessage {
+	items := sanitizeAssistantReplay(raw, supportsImageDetailOriginal)
+	if items == nil {
+		return nil
+	}
+	out := make([]json.RawMessage, len(items))
+	for i, item := range items {
+		out[i] = item.bytes()
+	}
+	return out
+}
+
 // sanitizeAssistantReplay is sanitizeOpenAIResponsesAssistantHistoryItemsForReplay
 // (packages/ai/src/utils.ts). It returns nil for a response with no
 // replayable assistant output.
@@ -26,10 +41,10 @@ func sanitizeAssistantReplay(raw []json.RawMessage, supportsImageDetailOriginal 
 			sanitized = append(sanitized, replayed)
 		}
 	}
-	for _, item := range sanitized {
-		switch item.get("type").String() {
+	for i := range sanitized {
+		switch sanitized[i].get("type").String() {
 		case "message", "function_call", "custom_tool_call", "compaction", "compaction_summary":
-			item.del("status")
+			sanitized[i].del("status")
 		}
 	}
 	replayable, empty := false, false

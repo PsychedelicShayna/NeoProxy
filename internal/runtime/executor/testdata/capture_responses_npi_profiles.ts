@@ -1,6 +1,6 @@
 // Exports NeoPi's OWN resolved catalogs for the openai-responses providers the
 // NeoProxy `responses` lane ports (meta, muse-code, sakana, abliteration,
-// bedrock-mantle), and
+// bedrock-mantle, openai), and
 // the model manager's discovery results over scripted /v1/models rosters, as
 // internal/registry/models/responses_neopi.json. The rosters run through
 // NeoPi's real provider model managers (resolveProviderModels) against a
@@ -52,6 +52,8 @@ export const project = (model: any) => ({
 			}
 		: {}),
 	compat: model.compat,
+	// The token tariff (USD per million) usage is billed at.
+	cost: { input: model.cost?.input ?? 0, output: model.cost?.output ?? 0, cacheRead: model.cost?.cacheRead ?? 0, cacheWrite: model.cost?.cacheWrite ?? 0 },
 });
 
 const providers = ["meta", "muse-code", "sakana", "abliteration", "bedrock-mantle"];
@@ -197,6 +199,17 @@ const seeds: Record<string, any[]> = {};
 				? getBundledModels(provider).map(project)
 				: seedModels(provider).map((spec: any) => project(buildModel(spec)));
 	}
+	// OpenAI's static catalog is its bundled slice; a successful discovery
+	// appends the authored seeds the bundle does not carry yet
+	// (appendUnbundledSeedModels). Only the chat (openai-responses) rows serve
+	// the Responses lane. Its discovery merge is NeoProxy's own (every listed
+	// id joins the seeds), so no roster scenarios are exported for it.
+	const bundledOpenAI = getBundledModels("openai").filter((model: any) => model.api === "openai-responses");
+	const bundledIds = new Set(bundledOpenAI.map((model: any) => model.id));
+	const unbundledOpenAI = seedModels("openai")
+		.map((spec: any) => buildModel(spec))
+		.filter((model: any) => model.api === "openai-responses" && !bundledIds.has(model.id));
+	seeds.openai = [...bundledOpenAI, ...unbundledOpenAI].map(project);
 }
 server.stop(true);
 const source = "NeoPi OWN seedModels + buildModel; provider model managers (resolveProviderModels)";

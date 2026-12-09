@@ -3,12 +3,15 @@ package cliproxy
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
 	"io"
 	"net/http"
 	"reflect"
+	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/klauspost/compress/zstd"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
@@ -21,8 +24,19 @@ import (
 )
 
 // neoPiModelsDevURL is where the models.dev catalog is fetched; tests point it
-// at a loopback server.
-var neoPiModelsDevURL = registry.NeoPiModelsDevURL
+// at a loopback server with setNeoPiModelsDevURL.
+var neoPiModelsDevURL atomic.Pointer[string]
+
+func init() {
+	url := registry.NeoPiModelsDevURL
+	neoPiModelsDevURL.Store(&url)
+}
+
+// setNeoPiModelsDevURL points the catalog fetch at url and returns the
+// previous address.
+func setNeoPiModelsDevURL(url string) string {
+	return *neoPiModelsDevURL.Swap(&url)
+}
 
 // neoPiZstdMagic is the zstd frame magic NeoPi sniffs (little-endian).
 const neoPiZstdMagic = 0xFD2FB528
@@ -84,9 +98,11 @@ func neoPiFetchModelsDev(ctx context.Context, cfg *config.Config, auth *coreauth
 		fetch = &neoPiCatalogFetch{done: make(chan struct{})}
 		session.inflight = fetch
 		cached, etag := session.payload, session.etag
-		// The shared request outlives the caller that started it.
+		// The shared request outlives the caller that started it; it keeps
+		// the address in force when it began.
+		url := *neoPiModelsDevURL.Load()
 		go func(ctx context.Context) {
-			payload, nextETag, err := neoPiFetchModelsDevPayload(ctx, selection, cached, etag)
+			payload, nextETag, err := neoPiFetchModelsDevPayload(ctx, selection, url, cached, etag)
 			session.mu.Lock()
 			if err == nil {
 				session.payload, session.etag = payload, nextETag
@@ -111,10 +127,83 @@ func neoPiFetchModelsDev(ctx context.Context, cfg *config.Config, auth *coreauth
 	return session.payload
 }
 
-// neoPiFetchModelsDevPayload is fetchCatalogPayload: a conditional GET that
-// answers the cached payload on 304. It returns the payload and its ETag.
-func neoPiFetchModelsDevPayload(ctx context.Context, selection helps.TransportSelection, cached []byte, etag string) ([]byte, string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, neoPiModelsDevURL, nil)
+// liveReferencesDigest is the content digest of the models.dev payload the
+// live references were last built from.
+var liveReferencesDigest struct {
+	sync.Mutex
+	sum [32]byte
+}
+
+// reregisterAfterLiveReferences re-registers the accounts whose published
+// rosters the live references enrich; tests replace it with
+// setReregisterAfterLiveReferences.
+var reregisterAfterLiveReferences atomic.Pointer[func(*Service)]
+
+func init() {
+	reregister := (*Service).reregisterNeoPiDiscovered
+	reregisterAfterLiveReferences.Store(&reregister)
+}
+
+// setReregisterAfterLiveReferences replaces the re-registration hook and
+// returns the previous one.
+func setReregisterAfterLiveReferences(hook func(*Service)) func(*Service) {
+	return *reregisterAfterLiveReferences.Swap(&hook)
+}
+
+// refreshLiveModelReferences refetches the models.dev catalog over the
+// server's own route (revalidated with its ETag) and makes it the live
+// reference that fills limits and prices no provider or bundled row knows.
+// When its content changed, the accounts it enriches are re-registered so
+// their published models pick it up now rather than at their next listing.
+func (s *Service) refreshLiveModelReferences(ctx context.Context) {
+	var cfg *config.Config
+	if s != nil {
+		s.cfgMu.RLock()
+		cfg = s.cfg
+		s.cfgMu.RUnlock()
+	}
+	reregister := *reregisterAfterLiveReferences.Load()
+	payload := neoPiFetchModelsDev(ctx, cfg, nil)
+	if len(payload) == 0 {
+		return
+	}
+	sum := sha256.Sum256(payload)
+	liveReferencesDigest.Lock()
+	changed := sum != liveReferencesDigest.sum && registry.SetLiveModelsDevReferences(payload)
+	if changed {
+		liveReferencesDigest.sum = sum
+	}
+	liveReferencesDigest.Unlock()
+	if changed {
+		reregister(s)
+	}
+}
+
+// reregisterNeoPiDiscovered re-registers every enabled account whose
+// published roster the live references enrich: those a NeoPi discovery
+// serves, xAI's discovered sign-ins and keys, and Claude and Codex accounts.
+func (s *Service) reregisterNeoPiDiscovered() {
+	if s == nil || s.coreManager == nil {
+		return
+	}
+	for _, a := range s.coreManager.List() {
+		if a == nil || a.Disabled {
+			continue
+		}
+		enriched := xaiUsesModelDiscovery(a) || strings.EqualFold(a.Provider, "claude") || strings.EqualFold(a.Provider, "codex")
+		for _, d := range neoPiDiscoveries {
+			enriched = enriched || d.serves(a)
+		}
+		if enriched {
+			s.refreshModelRegistrationForAuth(a)
+		}
+	}
+}
+
+// neoPiFetchModelsDevPayload is fetchCatalogPayload: a conditional GET of url
+// that answers the cached payload on 304. It returns the payload and its ETag.
+func neoPiFetchModelsDevPayload(ctx context.Context, selection helps.TransportSelection, url string, cached []byte, etag string) ([]byte, string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, "", err
 	}
