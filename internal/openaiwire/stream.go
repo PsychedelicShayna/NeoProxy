@@ -87,14 +87,19 @@ type Turn struct {
 	// Finalize applies the proxy's payload rules to the final body once.
 	Finalize func([]byte) []byte
 	// Do sends one HTTP attempt.
-	Do   func(*http.Request) (*http.Response, error)
-	Wait func(ctx context.Context, delay time.Duration) error
-	// Chain, when set, sends the turn as NeoPi's stateful previous_response_id
-	// chain. Request.Body then holds the full params and Finalize runs on
-	// whichever body each attempt sends.
-	Chain *Chain
+	Do    func(*http.Request) (*http.Response, error)
+	Wait  func(ctx context.Context, delay time.Duration) error
+	chain *Chain
+	epoch uint64
 	// SupportsImageDetailOriginal is the model's compat for replay sanitization.
 	SupportsImageDetailOriginal bool
+}
+
+// BindChain captures the account epoch while the session lease is current.
+// The request must carry full params; Finalize runs on each body sent.
+func (t *Turn) BindChain(chain *Chain) {
+	t.chain = chain
+	t.epoch = chain.accountEpoch()
 }
 
 // replayUnsafe is isOpenAIResponsesReplayUnsafeEvent: once such an event
@@ -170,11 +175,16 @@ func (t *Turn) Run(ctx context.Context, emit func([]byte) error) error {
 	params := t.Request.Body
 	body := params
 	var previousID string
-	var epoch uint64
+	chain, epoch := t.chain, t.epoch
 	var output *chainOutput
-	if t.Chain != nil {
-		params, body, previousID, epoch = t.Chain.open(params)
-		output = &chainOutput{}
+	if chain != nil {
+		var current bool
+		params, body, previousID, current = chain.open(params, epoch)
+		if current {
+			output = &chainOutput{}
+		} else {
+			chain = nil
+		}
 	}
 	finalize := func(b []byte) []byte {
 		if t.Finalize != nil {
@@ -189,8 +199,8 @@ func (t *Turn) Run(ctx context.Context, emit func([]byte) error) error {
 		}
 		live, err := t.attempt(ctx, body, emit, output)
 		if err == nil {
-			if t.Chain != nil {
-				t.Chain.complete(params, output, previousID != "", t.SupportsImageDetailOriginal, epoch)
+			if chain != nil {
+				chain.complete(params, output, previousID != "", t.SupportsImageDetailOriginal, epoch)
 			}
 			return nil
 		}
@@ -198,7 +208,7 @@ func (t *Turn) Run(ctx context.Context, emit func([]byte) error) error {
 			// The server rejected the chain baseline: retry once with the full
 			// transcript. Structurally cannot loop, the retry carries no
 			// previous_response_id.
-			if replay, ok := t.Chain.rejected(err, params, epoch); ok {
+			if replay, ok := chain.rejected(err, params, epoch); ok {
 				previousID = ""
 				params = replay
 				body = finalize(params)
@@ -212,14 +222,14 @@ func (t *Turn) Run(ctx context.Context, emit func([]byte) error) error {
 			(errors.As(err, &streamErr) && (streamErr.incomplete || streamErr.retryable) ||
 				errors.As(err, &inBand) && inBand.retryable || isTransportFailure(err))
 		if !retryable {
-			if t.Chain != nil {
-				t.Chain.fail(epoch)
+			if chain != nil {
+				chain.fail(epoch)
 			}
 			return err
 		}
 		if errWait := t.Wait(ctx, transientStreamRetryDelay); errWait != nil {
-			if t.Chain != nil {
-				t.Chain.fail(epoch)
+			if chain != nil {
+				chain.fail(epoch)
 			}
 			return errWait
 		}

@@ -122,6 +122,12 @@ type Chain struct {
 	epoch             uint64
 }
 
+func (c *Chain) accountEpoch() uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.epoch
+}
+
 // resetLocked is resetOpenAIResponsesChainState: the server-side append
 // baseline is forgotten, the failure history kept.
 func (c *Chain) resetLocked() {
@@ -136,12 +142,15 @@ func (c *Chain) resetLocked() {
 // responses only) and sends previous_response_id plus the delta input when
 // the baseline strictly prefixes the request. It returns the full params as
 // the turn will record them, the body to send, the previous response id the
-// body carries, and the epoch the turn opened in.
-func (c *Chain) open(full []byte) (params, body []byte, previousID string, epoch uint64) {
+// body carries, and whether the turn still belongs to this account epoch.
+func (c *Chain) open(full []byte, epoch uint64) (params, body []byte, previousID string, current bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if epoch != c.epoch {
+		return full, full, "", false
+	}
 	if c.disabled {
-		return full, full, "", c.epoch
+		return full, full, "", true
 	}
 	request := parseObject(full)
 	request.set("store", jsjson.Marshal(true))
@@ -150,12 +159,12 @@ func (c *Chain) open(full []byte) (params, body []byte, previousID string, epoch
 		if delta := codexwire.DeltaInput(c.lastParams, c.lastResponseItems, params); len(delta) > 0 && c.lastResponseID != "" {
 			request.set("previous_response_id", jsjson.Marshal(c.lastResponseID))
 			request.set("input", jsjson.Marshal(delta))
-			return params, request.bytes(), c.lastResponseID, c.epoch
+			return params, request.bytes(), c.lastResponseID, true
 		}
 		// History mutated or options changed: break the chain, replay in full.
 		c.resetLocked()
 	}
-	return params, params, "", c.epoch
+	return params, params, "", true
 }
 
 // rejected handles an error opening a chained request. It reports whether the

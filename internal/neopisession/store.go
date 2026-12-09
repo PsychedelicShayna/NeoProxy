@@ -93,10 +93,11 @@ type Request struct {
 }
 
 type session struct {
-	key     string
-	states  *States
-	account string
-	leases  int
+	key        string
+	states     *States
+	account    string
+	generation uint64
+	leases     int
 }
 
 // Store is AuthGatewaySessionStateStore: bounded per-conversation provider
@@ -126,12 +127,20 @@ func (s *Store) Len() int {
 // Lease is one request's claim on a retained session. Release must run for
 // every outcome of the request; until then the entry cannot be evicted.
 type Lease struct {
-	// States is the provider-session map for this request.
-	States *States
+	store      *Store
+	session    *session
+	generation uint64
+	released   bool
+}
 
-	store    *Store
-	session  *session
-	released bool
+// WithCurrentAccount binds provider state while the lease still belongs to the
+// current account generation. Bind must not perform I/O or call Store methods.
+func (l *Lease) WithCurrentAccount(bind func(*States)) {
+	l.store.mu.Lock()
+	defer l.store.mu.Unlock()
+	if !l.released && l.generation == l.session.generation {
+		bind(l.session.states)
+	}
 }
 
 // UpdateAccount resets the account-scoped records when an in-request retry
@@ -143,8 +152,10 @@ func (l *Lease) UpdateAccount(account string) {
 	defer l.store.mu.Unlock()
 	if l.session.account != account {
 		l.session.account = account
-		l.States.each(Record.ResetAccount)
+		l.session.generation++
+		l.session.states.each(Record.ResetAccount)
 	}
+	l.generation = l.session.generation
 }
 
 // Release gives up this request's claim. It is idempotent.
@@ -180,9 +191,10 @@ func (s *Store) Acquire(request Request) *Lease {
 	} else {
 		evicted = s.evictLocked()
 	}
+	lease := &Lease{store: s, session: claimed, generation: claimed.generation}
 	s.mu.Unlock()
 	closeAll(evicted)
-	return &Lease{States: claimed.states, store: s, session: claimed}
+	return lease
 }
 
 // claimLocked resolves keys to an entry, reusing the nearest ancestor, marks it
@@ -204,6 +216,7 @@ func (s *Store) claimLocked(keys []string, account string) (claimed *session, re
 		existing.leases++
 		if existing.account != account {
 			existing.account = account
+			existing.generation++
 			return existing, true
 		}
 		return existing, false

@@ -27,7 +27,9 @@ func TestStoreResetsAccountStateUnderTheStoreLock(t *testing.T) {
 	probe := &lockProbe{store: store}
 	request := Request{Provider: "openai", Model: "gpt-5.5", ClientKey: "conv", Account: "a"}
 	lease := store.Acquire(request)
-	lease.States.Get("provider", func() Record { return probe })
+	lease.WithCurrentAccount(func(states *States) {
+		states.Get("provider", func() Record { return probe })
+	})
 	lease.Release()
 
 	request.Account = "b"
@@ -50,7 +52,11 @@ func (r *record) ResetAccount() { r.resets++ }
 
 func claim(store *Store, request Request) (*Lease, *record) {
 	lease := store.Acquire(request)
-	return lease, lease.States.Get("provider", func() Record { return &record{} }).(*record)
+	var state *record
+	lease.WithCurrentAccount(func(states *States) {
+		state = states.Get("provider", func() Record { return &record{} }).(*record)
+	})
+	return lease, state
 }
 
 func conversation(messages ...string) Request {
@@ -161,5 +167,31 @@ func TestStoreScopesConversations(t *testing.T) {
 	}
 	if _, same := claim(store, base); same != state {
 		t.Error("the same conversation did not find its state")
+	}
+}
+
+func TestLeaseCannotBindAfterAccountChanges(t *testing.T) {
+	store := NewStore(MaxSessions)
+	request := Request{Provider: "openai", Model: "gpt-5.5", ClientKey: "conv", Account: "a"}
+	first := store.Acquire(request)
+	defer first.Release()
+
+	request.Account = "b"
+	second := store.Acquire(request)
+	defer second.Release()
+	first.WithCurrentAccount(func(*States) {
+		t.Fatal("an older lease bound retained state after the account changed")
+	})
+
+	request.Account = "a"
+	third := store.Acquire(request)
+	defer third.Release()
+	first.WithCurrentAccount(func(*States) {
+		t.Fatal("an older lease bound retained state after switching back")
+	})
+	bound := false
+	third.WithCurrentAccount(func(*States) { bound = true })
+	if !bound {
+		t.Fatal("the current lease could not bind retained state")
 	}
 }

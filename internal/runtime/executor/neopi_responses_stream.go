@@ -301,12 +301,14 @@ func (e *NeoPiResponsesExecutor) runNeoPi(ctx context.Context, auth *cliproxyaut
 		}
 		lease := neoPiGatewaySessions.Acquire(request)
 		defer lease.Release()
-		record := lease.States.Get(openaiwire.ResponsesRecordKey(turn.model.Provider), func() neopisession.Record {
-			return openaiwire.NewResponsesRecord()
-		}).(*openaiwire.ResponsesRecord)
+		lease.WithCurrentAccount(func(states *neopisession.States) {
+			record := states.Get(openaiwire.ResponsesRecordKey(turn.model.Provider), func() neopisession.Record {
+				return openaiwire.NewResponsesRecord()
+			}).(*openaiwire.ResponsesRecord)
+			runner.BindChain(record.Chain(turn.model.BaseURL, turn.model.ID, turn.sessionID))
+		})
 		runner.Request = &openaiwire.Request{URL: turn.request.URL, Header: turn.request.Header, Body: turn.unfinalized}
 		runner.Finalize = func(body []byte) []byte { return helps.FinalizePayload(ctx, body) }
-		runner.Chain = record.Chain(turn.model.BaseURL, turn.model.ID, turn.sessionID)
 		runner.SupportsImageDetailOriginal = turn.model.Compat.SupportsImageDetailOriginal
 	}
 	return runner.Run(ctx, emit)
