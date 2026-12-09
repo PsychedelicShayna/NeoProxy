@@ -156,7 +156,7 @@ func TestDetectCredentialFileFormats(t *testing.T) {
 		t.Fatalf("native file: %+v %v", file, err)
 	}
 	file, err = detectCredentialFile("auth.json", []byte(`{"OPENAI_API_KEY":"sk-proj-only"}`))
-	if err != nil || file.APIKey != "sk-proj-only" || file.Provider != "codex" {
+	if err != nil || file.APIKey != "sk-proj-only" || file.Provider != "openai" {
 		t.Fatalf("api-key-only codex file: %+v %v", file, err)
 	}
 	for _, bad := range []string{`[1,2]`, `{"hello":"world"}`, `not json`} {

@@ -91,6 +91,9 @@ var (
 	sakanaDiscovery        = newResponsesDiscovery(registry.ResponsesSakana, "")
 	abliterationDiscovery  = newResponsesDiscovery(registry.ResponsesAbliterate, "")
 	bedrockMantleDiscovery = newResponsesDiscovery(registry.ResponsesBedrockMantle, "")
+	// openaiDiscovery lists an OpenAI Platform key's `/v1/models` and keeps the
+	// whole known catalog beside every announced id.
+	openaiDiscovery = newResponsesDiscovery(registry.ResponsesOpenAI, "openai")
 	// googleDiscovery lists GET /v1beta/models; NeoPi keeps its bundled rows and
 	// overlays the listing, so its bundled catalog stays authoritative.
 	googleDiscovery = &neoPiDiscovery{provider: "gemini", ttl: 2 * time.Hour, retry: 5 * time.Minute, timeout: 0,
@@ -121,7 +124,7 @@ var (
 		bundled: neoPiStaticSeed(registry.GitLabDuoAgentSeedModels), fetch: executor.FetchGitLabDuoAgentModels, scope: gitlabDuoAgentDiscoveryScope,
 		entries: map[string]*neoPiDiscoveryEntry{}}
 
-	neoPiDiscoveries = []*neoPiDiscovery{kimiDiscovery, devinDiscovery, cursorDiscovery, googleDiscovery, umansDiscovery, museCodeDiscovery, metaAPIKeyDiscovery, sakanaDiscovery, abliterationDiscovery, bedrockMantleDiscovery, factoryDroidDiscovery, githubCopilotDiscovery, gitlabDuoAgentDiscovery}
+	neoPiDiscoveries = []*neoPiDiscovery{kimiDiscovery, devinDiscovery, cursorDiscovery, googleDiscovery, umansDiscovery, museCodeDiscovery, metaAPIKeyDiscovery, sakanaDiscovery, abliterationDiscovery, bedrockMantleDiscovery, openaiDiscovery, factoryDroidDiscovery, githubCopilotDiscovery, gitlabDuoAgentDiscovery}
 )
 
 // factoryDroidDiscoveryScope is the account scope NeoPi namespaces a Factory
@@ -161,7 +164,10 @@ func newResponsesDiscovery(neoPiProvider, provider string) *neoPiDiscovery {
 		match: func(a *coreauth.Auth) bool { return executor.ResponsesProviderOfAuth(a) == neoPiProvider },
 		bundled: func(*coreauth.Auth) []*ModelInfo {
 			owner, modelType := "meta", "meta"
-			if provider == "" {
+			switch {
+			case neoPiProvider == registry.ResponsesOpenAI:
+				owner, modelType = "openai", "openai"
+			case provider == "":
 				owner, modelType = neoPiProvider, "openai-compatibility"
 			}
 			return registry.ResponsesModels(neoPiProvider, owner, modelType, nil)

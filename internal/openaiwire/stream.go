@@ -87,8 +87,19 @@ type Turn struct {
 	// Finalize applies the proxy's payload rules to the final body once.
 	Finalize func([]byte) []byte
 	// Do sends one HTTP attempt.
-	Do   func(*http.Request) (*http.Response, error)
-	Wait func(ctx context.Context, delay time.Duration) error
+	Do    func(*http.Request) (*http.Response, error)
+	Wait  func(ctx context.Context, delay time.Duration) error
+	chain *Chain
+	epoch uint64
+	// SupportsImageDetailOriginal is the model's compat for replay sanitization.
+	SupportsImageDetailOriginal bool
+}
+
+// BindChain captures the account epoch while the session lease is current.
+// The request must carry full params; Finalize runs on each body sent.
+func (t *Turn) BindChain(chain *Chain) {
+	t.chain = chain
+	t.epoch = chain.accountEpoch()
 }
 
 // replayUnsafe is isOpenAIResponsesReplayUnsafeEvent: once such an event
@@ -161,21 +172,65 @@ func (t *Turn) Run(ctx context.Context, emit func([]byte) error) error {
 	if t.Wait == nil {
 		t.Wait = neopiretry.Sleep
 	}
-	body := t.Request.Body
-	if t.Finalize != nil {
-		body = t.Finalize(body)
+	params := t.Request.Body
+	body := params
+	var previousID string
+	chain, epoch := t.chain, t.epoch
+	var output *chainOutput
+	if chain != nil {
+		var current bool
+		params, body, previousID, current = chain.open(params, epoch)
+		if current {
+			output = &chainOutput{}
+		} else {
+			chain = nil
+		}
 	}
+	finalize := func(b []byte) []byte {
+		if t.Finalize != nil {
+			return t.Finalize(b)
+		}
+		return b
+	}
+	body = finalize(body)
 	for attempt := 0; ; attempt++ {
-		live, err := t.attempt(ctx, body, emit)
+		if output != nil {
+			output.reset()
+		}
+		live, err := t.attempt(ctx, body, emit, output)
+		if err == nil {
+			if chain != nil {
+				chain.complete(params, output, previousID != "", t.SupportsImageDetailOriginal, epoch)
+			}
+			return nil
+		}
+		if previousID != "" && !live && ctx.Err() == nil {
+			// The server rejected the chain baseline: retry once with the full
+			// transcript. Structurally cannot loop, the retry carries no
+			// previous_response_id.
+			if replay, ok := chain.rejected(err, params, epoch); ok {
+				previousID = ""
+				params = replay
+				body = finalize(params)
+				attempt--
+				continue
+			}
+		}
 		var streamErr *StreamError
 		var inBand *InBandError
 		retryable := err != nil && !live && attempt < maxTransientStreamRetries && ctx.Err() == nil &&
 			(errors.As(err, &streamErr) && (streamErr.incomplete || streamErr.retryable) ||
 				errors.As(err, &inBand) && inBand.retryable || isTransportFailure(err))
 		if !retryable {
+			if chain != nil {
+				chain.fail(epoch)
+			}
 			return err
 		}
 		if errWait := t.Wait(ctx, transientStreamRetryDelay); errWait != nil {
+			if chain != nil {
+				chain.fail(epoch)
+			}
 			return errWait
 		}
 	}
@@ -190,7 +245,7 @@ func isTransportFailure(err error) bool {
 
 // attempt opens the stream and relays it; live reports whether any event was
 // handed to emit.
-func (t *Turn) attempt(ctx context.Context, body []byte, emit func([]byte) error) (live bool, err error) {
+func (t *Turn) attempt(ctx context.Context, body []byte, emit func([]byte) error, output *chainOutput) (live bool, err error) {
 	// Keep the caller's cancellation, but impose no local response timeout:
 	// a connection may be established long before response headers arrive.
 	attemptCtx, cancel := context.WithCancel(ctx)
@@ -305,6 +360,9 @@ func (t *Turn) attempt(ctx context.Context, body []byte, emit func([]byte) error
 				}
 				return &StreamError{Message: message, Event: frame, retryable: providerRetryableMessage(message)}
 			}
+		}
+		if output != nil {
+			output.observe(event)
 		}
 		if terminalEvent(kind) {
 			sawTerminal = true

@@ -193,10 +193,14 @@ func (s *ProviderSubscription) at(site string) *ProviderSubscription {
 // (management StartOAuthV8: claude, codex, antigravity, kimi, xai, grok-build, devin, meta, zai, cursor, nous-portal, factory-droid, github-copilot, gitlab-duo, gitlab-duo-agent).
 // gemini-cli, qwen and iflow have no handler and are therefore key-only or absent.
 var providerCatalog = []ProviderInfo{
-	{ID: "codex", Name: "ChatGPT / Codex", Vendor: "OpenAI", Hue: 165, Chroma: providerChroma, Methods: []string{"subscription", "apiKey"},
+	{ID: "codex", Name: "ChatGPT / Codex", Vendor: "OpenAI", Hue: 165, Chroma: providerChroma, Methods: []string{"subscription"},
 		Subscription: &ProviderSubscription{Flow: "browser", Modes: []string{"browser", "device"}, Note: "Use OpenAI's browser sign-in, or enter a device code on OpenAI's verification page. NeoProxy keeps the sign-in refreshed."},
-		APIKey:       &ProviderAPIKey{Style: "openai", BaseURL: "https://api.openai.com/v1", KeyHint: "sk-...", GetKeyURL: "https://platform.openai.com/api-keys"},
 		Plans:        chatGPTPlans, engine: "codex"},
+	// An OpenAI Platform API key is NeoPi's first-party `openai` provider, not
+	// a Codex subscription: its own catalog, endpoint and chaining.
+	{ID: "openai", Name: "OpenAI", Vendor: "OpenAI", Hue: 165, Chroma: providerChroma, Methods: []string{"apiKey"},
+		APIKey: &ProviderAPIKey{Style: "openai", BaseURL: "https://api.openai.com/v1", KeyHint: "sk-... (not checked before it is added)", GetKeyURL: "https://platform.openai.com/api-keys"},
+		Plans:  []ProviderPlan{}, engine: "openai"},
 	{ID: "claude", Name: "Claude", Vendor: "Anthropic", Hue: 45, Chroma: providerChroma, Methods: []string{"subscription", "apiKey"},
 		Subscription: browser("Opens Anthropic's sign-in in a new tab. If this page doesn't continue after you approve, copy the address your browser ends up on and paste it here. NeoProxy keeps the sign-in refreshed."),
 		APIKey:       &ProviderAPIKey{Style: "anthropic", BaseURL: "https://api.anthropic.com", KeyHint: "sk-ant-...", GetKeyURL: "https://console.anthropic.com/settings/keys"},
@@ -575,8 +579,10 @@ func catalogProviderID(engineProvider, compatName string) string {
 		return "custom"
 	}
 	switch id := strings.ToLower(strings.TrimSpace(engineProvider)); id {
-	case "codex", "openai", "openai-codex", "chatgpt":
+	case "codex", "openai-codex", "chatgpt":
 		return "codex"
+	case "openai":
+		return "openai"
 	case "claude", "anthropic", "claude-code":
 		return "claude"
 	case "gemini", "gemini-cli", "google", "vertex", "gemini-interactions", "aistudio", "google-gemini":

@@ -27,7 +27,10 @@ func FetchResponsesModels(ctx context.Context, cfg *config.Config, auth *cliprox
 		return nil, fmt.Errorf("responses models: %s is not a NeoPi Responses provider", authProviderName(auth))
 	}
 	ownedBy, modelType := "meta", "meta"
-	if !strings.EqualFold(strings.TrimSpace(authProviderName(auth)), "meta") {
+	switch {
+	case provider == registry.ResponsesOpenAI:
+		ownedBy, modelType = "openai", "openai"
+	case !strings.EqualFold(strings.TrimSpace(authProviderName(auth)), "meta"):
 		ownedBy, modelType = compatOwner(auth), "openai-compatibility"
 	}
 	baseURL, token := neoPiResponsesCredsOf("", auth)

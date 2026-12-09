@@ -71,6 +71,12 @@ func ShapeResponses(model *registry.NeoPiModel, ctx Context, opts Options, acces
 	if name := model.Compat.SessionHeader; name != "" && opts.SessionID != "" && len(header.Values(name)) == 0 {
 		header.Set(name, opts.SessionID)
 	}
+	// applyInferenceHeaders: the official OpenAI backend reads the
+	// conversation id from session_id and x-client-request-id.
+	if model.Provider == registry.ResponsesOpenAI && opts.SessionID != "" {
+		header.Set("session_id", opts.SessionID)
+		header.Set("x-client-request-id", opts.SessionID)
+	}
 	header.Set("User-Agent", NeoPiUserAgent)
 	// A keyless account's NO_AUTH_SENTINEL sends no Authorization.
 	if accessToken != NoAuthSentinel {
