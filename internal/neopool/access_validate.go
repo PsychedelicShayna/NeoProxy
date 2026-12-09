@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/anthropicnpi"
+	azureauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/azure"
 	umansauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/umans"
 	zaiauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/zai"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
@@ -169,6 +170,11 @@ func listUpstreamModels(ctx context.Context, style, base, key string) ([]string,
 // (see modelRoutes). Providers NeoProxy serves through NeoPi's own provider
 // check their keys the way NeoPi's sign-in does (see validateNeoPiKey).
 func validateCatalogKey(ctx context.Context, info ProviderInfo, base string, preferred regionChoice, key string) (string, []string, map[string]modelRoute, error) {
+	if info.ID == azureauth.Provider {
+		// NeoPi's azure auth rule has no validate hook: the key is kept as
+		// entered, and its catalog is NeoPi's bundled one.
+		return base, nil, nil, nil
+	}
 	switch registry.ResponsesProviderForBaseURL(base) {
 	case "":
 	case registry.ResponsesBedrockMantle:
@@ -179,6 +185,11 @@ func validateCatalogKey(ctx context.Context, info ProviderInfo, base string, pre
 		return registry.BedrockMantleBaseURL(base), nil, nil, nil
 	default:
 		return base, nil, nil, validateResponsesKey(ctx, base, key)
+	}
+	if info.ID == registry.ResponsesOpenAI {
+		// NeoPi's openai auth rule has no validate hook: the key is kept as
+		// entered, and discovery lists its models once it serves.
+		return base, nil, nil, nil
 	}
 	if info.ID == "zai" {
 		return zaiauth.CodingPlanBaseURL, nil, nil, validateZaiKey(ctx, key)

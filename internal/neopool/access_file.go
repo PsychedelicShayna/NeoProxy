@@ -39,7 +39,8 @@ func detectCredentialFile(uploadName string, data []byte) (credentialFile, error
 	}
 	if key, ok := doc["OPENAI_API_KEY"].(string); ok {
 		if key = strings.TrimSpace(key); key != "" {
-			return credentialFile{Format: "codex-cli", Provider: "codex", APIKey: key}, nil
+			// A key-only Codex CLI file holds an OpenAI Platform key.
+			return credentialFile{Format: "codex-cli", Provider: "openai", APIKey: key}, nil
 		}
 		return credentialFile{}, accessErr(http.StatusBadRequest, "This Codex CLI file has no sign-in tokens and no API key. Sign in with the Codex CLI first, then upload ~/.codex/auth.json again.")
 	}

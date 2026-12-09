@@ -169,6 +169,8 @@ func (p *usageQueuePlugin) HandleUsage(ctx context.Context, record coreusage.Rec
 		ServiceTier:         serviceTier,
 		ResponseServiceTier: responseServiceTier,
 		ResponseModel:       responseModel,
+		CostUSD:             record.CostUSD,
+		CostModel:           record.CostModel,
 	})
 	if err != nil {
 		return
@@ -201,6 +203,9 @@ type queuedUsageDetail struct {
 	ServiceTier         string                   `json:"service_tier"`
 	ResponseServiceTier string                   `json:"response_service_tier,omitempty"`
 	ResponseModel       string                   `json:"response_model,omitempty"`
+	// CostUSD is the request's list-price cost, priced as CostModel.
+	CostUSD   float64 `json:"cost_usd,omitempty"`
+	CostModel string  `json:"cost_model,omitempty"`
 }
 
 type requestDetail struct {

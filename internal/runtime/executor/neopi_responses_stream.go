@@ -8,6 +8,8 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/cursorwire"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/neopisession"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/openaiwire"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
@@ -25,6 +27,11 @@ import (
 // the relay, so clients never see it.
 const neoPiResponsesSubscriptionUsageEvent = "response.subscription_usage"
 
+// neoPiGatewaySessions is the auth gateway's server-owned session-state store
+// (AuthGatewaySessionStateStore): the provider state a conversation keeps
+// across turns, here the first-party OpenAI previous_response_id chains.
+var neoPiGatewaySessions = neopisession.NewStore(neopisession.MaxSessions)
+
 // neoPiResponsesTurn is one chat request shaped by NeoPi's openai-responses
 // provider, with the proxy state its events need.
 type neoPiResponsesTurn struct {
@@ -37,6 +44,13 @@ type neoPiResponsesTurn struct {
 	applyPatch      *helps.ApplyPatchResponsesState
 	reporter        *helps.UsageReporter
 	claudeTokens    *helps.ClaudeInputTokenState
+	// model, sessionID, gateway and unfinalized place a first-party OpenAI
+	// turn on its retained session: the routing session, the session-store
+	// request (without the account) and the full params before payload rules.
+	model       *registry.NeoPiModel
+	sessionID   string
+	gateway     *neopisession.Request
+	unfinalized []byte
 }
 
 // neoPiClientPromptCacheKey is the client's prompt cache identity, if any.
@@ -130,16 +144,39 @@ func (e *NeoPiResponsesExecutor) shapeNeoPi(ctx context.Context, auth *cliproxya
 	ctx = helps.WithPayloadFinalizer(ctx, helps.NewPayloadFinalizer(e.cfg, e.Identifier(), baseModel, to.String(), "", originalTranslated, req, opts))
 	_, token := e.neoPiResponsesCreds(auth)
 	conversation, options := openaiwire.FromResponses(body, model)
-	restoreNeoPiSourceIntent(from, originalPayload, &conversation, &options)
+	restoreNeoPiSourceIntent(from, originalPayload, req.Model, &conversation, &options)
 	conversation.ReconstructAssistantHistory = true
+	conversation.ChatServerHistory = from != sdktranslator.FormatOpenAIResponse
 	conversation.NativeUserHistory = from == sdktranslator.FormatOpenAIResponse
 	options.SessionID = neoPiResponsesSessionID(e.Identifier(), req, opts)
+	var gateway *neopisession.Request
+	if (model.Provider == registry.ResponsesOpenAI || model.Provider == registry.ResponsesAzure) && e.binding == nil {
+		var sessionID string
+		if sessionID, gateway, err = e.neoPiGatewaySession(ctx, model, baseModel, req, opts); err != nil {
+			return ctx, nil, err
+		}
+		options.SessionID = sessionID
+		if model.Provider == registry.ResponsesAzure {
+			// Azure keeps no response chain; only the gateway's routing
+			// session reaches it, as its prompt cache key.
+			gateway = nil
+		}
+	}
 	if e.StreamSimple {
 		if options.MaxTokens == nil && model.MaxTokens > 0 {
 			maxTokens := float64(model.MaxTokens)
 			options.MaxTokens = &maxTokens
 		}
 		openaiwire.NormalizeMandatoryReasoning(model, &options)
+		// streamSimple's openai-responses options (stream.ts mapOptionsForApi)
+		// carry no caller include: only the compat's encrypted-reasoning
+		// include reaches the request.
+		options.Include = nil
+		// Nor a caller summary: only hideThinkingSummary (an explicit null)
+		// reaches the provider, which otherwise applies its own default.
+		if options.SummarySet && options.ReasoningSummary != "" {
+			options.SummarySet, options.ReasoningSummary = false, ""
+		}
 	}
 	if e.binding != nil {
 		options.SessionID = e.binding.session
@@ -148,7 +185,13 @@ func (e *NeoPiResponsesExecutor) shapeNeoPi(ctx context.Context, auth *cliproxya
 		}
 	}
 	responseFormat := cliproxyexecutor.ResponseFormatOrSource(opts)
-	shaped := openaiwire.ShapeResponses(model, conversation, options, token)
+	var shaped *openaiwire.Request
+	if model.Provider == registry.ResponsesAzure {
+		shaped = openaiwire.ShapeAzureResponses(model, conversation, options, token, neoPiAzureEndpoint(auth))
+	} else {
+		shaped = openaiwire.ShapeResponses(model, conversation, options, token)
+	}
+	unfinalized := shaped.Body
 	shaped.Body = helps.FinalizePayload(ctx, shaped.Body)
 	// NeoPi sets X-Stainless-Timeout over every other header it sends.
 	timeout := shaped.Header.Get("X-Stainless-Timeout")
@@ -169,7 +212,68 @@ func (e *NeoPiResponsesExecutor) shapeNeoPi(ctx context.Context, auth *cliproxya
 		body:            body,
 		applyPatch:      applyPatch,
 		claudeTokens:    helps.NewClaudeInputTokenState(from, to, responseFormat, originalPayload),
+		model:           model,
+		sessionID:       options.SessionID,
+		gateway:         gateway,
+		unfinalized:     unfinalized,
 	}, nil
+}
+
+// neoPiGatewaySession is the auth gateway's view of a first-party OpenAI
+// request (auth-gateway/server.ts): the routing session is the client's
+// prompt cache key, else deriveSessionId over the parsed context; the
+// session-store request places the turn on the conversation it continues.
+// Chat and Responses clients are parsed as the gateway's routes parse them;
+// other client formats as their chat translation.
+func (e *NeoPiResponsesExecutor) neoPiGatewaySession(ctx context.Context, model *registry.NeoPiModel, baseModel string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (string, *neopisession.Request, error) {
+	source := opts.OriginalRequest
+	if len(source) == 0 {
+		source = req.Payload
+	}
+	var parsed *cursorwire.Request
+	var err error
+	switch opts.SourceFormat {
+	case sdktranslator.FormatOpenAIResponse:
+		parsed, err = cursorwire.ParseOpenAIResponses(source, opts.Headers.Get)
+	case sdktranslator.FormatOpenAI:
+		parsed, err = cursorwire.ParseOpenAIChat(source, opts.Headers.Get)
+	default:
+		var chat []byte
+		if chat, err = helps.TranslateRequestReturningError(ctx, opts.Headers, e.cfg, opts.SourceFormat, sdktranslator.FormatOpenAI, baseModel, bytes.Clone(req.Payload), true, helps.APIKeyModelIsCompat(req)); err != nil {
+			return "", nil, err
+		}
+		parsed, err = cursorwire.ParseOpenAIChat(chat, opts.Headers.Get)
+	}
+	if err != nil {
+		return "", nil, statusErr{code: http.StatusBadRequest, msg: err.Error()}
+	}
+	clientKey := parsed.PromptCacheKey
+	if clientKey == "" {
+		clientKey = neoPiClientPromptCacheKey(req, opts)
+	}
+	request := &neopisession.Request{ClientKey: clientKey, Provider: model.Provider, Model: model.ID, Client: neoPiCallerScope(req, opts)}
+	if clientKey != "" {
+		return clientKey, request, nil
+	}
+	request.SystemPrompt = strings.Join(parsed.Context.SystemPrompt, "\n\n")
+	if len(parsed.Context.Tools) > 0 {
+		request.ToolsJSON = cursorwire.ToolsJSON(parsed.Context.Tools)
+	}
+	request.Messages = make([]string, len(parsed.Context.Messages))
+	for i, message := range parsed.Context.Messages {
+		request.Messages[i] = cursorwire.MessageJSON(message)
+	}
+	return cursorwire.DeriveSessionID(baseModel, &parsed.Context), request, nil
+}
+
+// neoPiCallerScope is the downstream caller a retained session belongs to,
+// as a scoped gateway client is.
+func neoPiCallerScope(req cliproxyexecutor.Request, opts cliproxyexecutor.Options) string {
+	if scope, _ := opts.Metadata[cliproxyexecutor.CallerScopeMetadataKey].(string); scope != "" {
+		return scope
+	}
+	scope, _ := req.Metadata[cliproxyexecutor.CallerScopeMetadataKey].(string)
+	return scope
 }
 
 // applyTransportHeaders adds the provider transport's headers (Muse Code's
@@ -202,6 +306,32 @@ func (e *NeoPiResponsesExecutor) runNeoPi(ctx context.Context, auth *cliproxyaut
 			}
 			return response, err
 		},
+	}
+	if turn.model.Provider == registry.ResponsesAzure {
+		// Azure retries a rejected reasoning effort with the nearest accepted
+		// value; the rewrite starts from the shaped params so the payload
+		// rules run last on every body sent.
+		runner.Request = &openaiwire.Request{URL: turn.request.URL, Header: turn.request.Header, Body: turn.unfinalized}
+		runner.Finalize = func(body []byte) []byte { return helps.FinalizePayload(ctx, body) }
+		runner.EffortFallback = true
+	}
+	if turn.gateway != nil && openaiwire.StatefulEnabled(turn.model.Compat) {
+		// The lease keeps the conversation's entry out of eviction until the
+		// turn settles; a different account than the entry last saw resets
+		// its account-scoped chain baselines.
+		request := *turn.gateway
+		if auth != nil {
+			request.Account = auth.ID
+		}
+		lease := neoPiGatewaySessions.Acquire(request)
+		defer lease.Release()
+		record := lease.States.Get(openaiwire.ResponsesRecordKey(turn.model.Provider), func() neopisession.Record {
+			return openaiwire.NewResponsesRecord()
+		}).(*openaiwire.ResponsesRecord)
+		runner.Request = &openaiwire.Request{URL: turn.request.URL, Header: turn.request.Header, Body: turn.unfinalized}
+		runner.Finalize = func(body []byte) []byte { return helps.FinalizePayload(ctx, body) }
+		runner.Chain = record.Chain(turn.model.BaseURL, turn.model.ID, turn.sessionID)
+		runner.SupportsImageDetailOriginal = turn.model.Compat.SupportsImageDetailOriginal
 	}
 	return runner.Run(ctx, emit)
 }
@@ -324,6 +454,8 @@ func (s *neoPiResponsesStream) translate(event []byte) (chunks [][]byte, complet
 			event = normalized
 		}
 	}
+	// NeoPi re-encodes every computer call in its own shape.
+	event = openaiwire.NormalizeComputerCallEvent(event)
 	bridgeErr := statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage}
 	var lines [][]byte
 	var failed bool

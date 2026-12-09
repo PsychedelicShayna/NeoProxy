@@ -91,6 +91,9 @@ var (
 	sakanaDiscovery        = newResponsesDiscovery(registry.ResponsesSakana, "")
 	abliterationDiscovery  = newResponsesDiscovery(registry.ResponsesAbliterate, "")
 	bedrockMantleDiscovery = newResponsesDiscovery(registry.ResponsesBedrockMantle, "")
+	// openaiDiscovery lists an OpenAI Platform key's `/v1/models` and keeps the
+	// whole known catalog beside every announced id.
+	openaiDiscovery = newResponsesDiscovery(registry.ResponsesOpenAI, "openai")
 	// googleDiscovery lists GET /v1beta/models; NeoPi keeps its bundled rows and
 	// overlays the listing, so its bundled catalog stays authoritative.
 	googleDiscovery = &neoPiDiscovery{provider: "gemini", ttl: 2 * time.Hour, retry: 5 * time.Minute, timeout: 0,
@@ -121,7 +124,7 @@ var (
 		bundled: neoPiStaticSeed(registry.GitLabDuoAgentSeedModels), fetch: executor.FetchGitLabDuoAgentModels, scope: gitlabDuoAgentDiscoveryScope,
 		entries: map[string]*neoPiDiscoveryEntry{}}
 
-	neoPiDiscoveries = []*neoPiDiscovery{kimiDiscovery, devinDiscovery, cursorDiscovery, googleDiscovery, umansDiscovery, museCodeDiscovery, metaAPIKeyDiscovery, sakanaDiscovery, abliterationDiscovery, bedrockMantleDiscovery, factoryDroidDiscovery, githubCopilotDiscovery, gitlabDuoAgentDiscovery}
+	neoPiDiscoveries = []*neoPiDiscovery{kimiDiscovery, devinDiscovery, cursorDiscovery, googleDiscovery, umansDiscovery, museCodeDiscovery, metaAPIKeyDiscovery, sakanaDiscovery, abliterationDiscovery, bedrockMantleDiscovery, openaiDiscovery, factoryDroidDiscovery, githubCopilotDiscovery, gitlabDuoAgentDiscovery}
 )
 
 // factoryDroidDiscoveryScope is the account scope NeoPi namespaces a Factory
@@ -161,7 +164,10 @@ func newResponsesDiscovery(neoPiProvider, provider string) *neoPiDiscovery {
 		match: func(a *coreauth.Auth) bool { return executor.ResponsesProviderOfAuth(a) == neoPiProvider },
 		bundled: func(*coreauth.Auth) []*ModelInfo {
 			owner, modelType := "meta", "meta"
-			if provider == "" {
+			switch {
+			case neoPiProvider == registry.ResponsesOpenAI:
+				owner, modelType = "openai", "openai"
+			case provider == "":
 				owner, modelType = neoPiProvider, "openai-compatibility"
 			}
 			return registry.ResponsesModels(neoPiProvider, owner, modelType, nil)
@@ -176,7 +182,7 @@ func (d *neoPiDiscovery) models(a *coreauth.Auth, now time.Time) ([]*ModelInfo, 
 	defer d.mu.Unlock()
 	entry := d.entries[a.ID]
 	if entry == nil || entry.scope != d.scopeOf(a) {
-		return d.bundled(a), true
+		return liveBundled(d.bundled(a)), true
 	}
 	// A successful empty listing stands for this cycle but, as in NeoPi's
 	// model manager, is not cached as authoritative: it retries after d.retry.
@@ -188,25 +194,62 @@ func (d *neoPiDiscovery) models(a *coreauth.Auth, now time.Time) ([]*ModelInfo, 
 	backingOff := !entry.failedAt.IsZero() && now.Sub(entry.failedAt) < d.retry
 	stale := !fresh && !backingOff && !entry.inFlight
 	if entry.models == nil {
-		return d.bundled(a), stale
+		return liveBundled(d.bundled(a)), stale
 	}
+	// The served roster is the union of the listing and the known catalog: a
+	// known model the listing leaves out (pulled from discoverability, never
+	// announced, or not entitled to this account) stays offered, after the
+	// listed rows. An account that cannot serve it learns so through the
+	// conductor's per-account model cooldown on its model-not-found answer.
 	out := make([]*ModelInfo, 0, len(entry.models))
+	listed := make(map[string]bool, len(entry.models))
 	for _, model := range entry.models {
 		clone := *model
 		clone.NeoPi = model.NeoPi.Clone()
 		out = append(out, &clone)
+		listed[model.ID] = true
+	}
+	for _, model := range liveBundled(d.bundled(a)) {
+		if !listed[model.ID] {
+			out = append(out, model)
+		}
 	}
 	return out, stale
 }
 
+// liveBundled returns copies of rows only the bundled catalog vouches for,
+// refreshed with their own provider's live models.dev limits and prices.
+func liveBundled(models []*ModelInfo) []*ModelInfo {
+	out := make([]*ModelInfo, len(models))
+	for i, model := range models {
+		clone := *model
+		registry.RefreshBundledFromLiveReference(&clone)
+		out[i] = &clone
+	}
+	return out
+}
+
 // registerNeoPiDiscovered returns a's models for registration, queueing a
-// fetch when its listing is stale.
+// fetch when its listing is stale. Limits and prices neither the listing nor
+// the known catalog supplies are filled from the live models.dev reference.
 func (s *Service) registerNeoPiDiscovered(d *neoPiDiscovery, a *coreauth.Auth) []*ModelInfo {
 	models, stale := d.models(a, time.Now())
 	if stale {
 		s.queueNeoPiDiscovery(d, a)
 	}
-	return models
+	return enrichWithLiveReferences(models)
+}
+
+// enrichWithLiveReferences returns copies of models with what their own
+// sources left unknown filled from the live reference.
+func enrichWithLiveReferences(models []*ModelInfo) []*ModelInfo {
+	out := make([]*ModelInfo, len(models))
+	for i, model := range models {
+		clone := *model
+		registry.EnrichWithLiveReference(&clone)
+		out[i] = &clone
+	}
+	return out
 }
 
 // queueNeoPiDiscovery fetches a's listing in the background unless a fetch
@@ -292,12 +335,14 @@ func forgetNeoPiDiscovery(id string) {
 func (s *Service) runNeoPiDiscovery(ctx context.Context) {
 	ticker := time.NewTicker(neoPiDiscoverySweepEvery)
 	defer ticker.Stop()
+	s.refreshLiveModelReferences(ctx)
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
 		}
+		s.refreshLiveModelReferences(ctx)
 		if s.coreManager == nil {
 			continue
 		}
@@ -348,45 +393,58 @@ func metaDiscoveryFor(a *coreauth.Auth) *neoPiDiscovery {
 
 // neoPiResponsesModelsFor replaces the configured model list of an
 // openai-compatibility key at a Sakana, Abliteration or Bedrock Mantle address
-// with NeoPi's discovered catalog; any other account keeps fallback.
+// with NeoPi's discovered catalog, and of an Azure account with NeoPi's Azure
+// catalog; any other account keeps fallback.
 func (s *Service) neoPiResponsesModelsFor(a *coreauth.Auth, fallback []*ModelInfo) []*ModelInfo {
+	owner := strings.TrimSpace(a.Attributes["compat_name"])
+	if owner == "" {
+		owner = strings.TrimSpace(a.Provider)
+	}
+	if executor.ResponsesProviderOfAuth(a) == registry.ResponsesAzure {
+		// NeoPi has no Azure discovery: its catalog is the bundled rows, with
+		// limits and prices refreshed from the live reference.
+		return withConfiguredAliases(liveBundled(registry.ResponsesModels(registry.ResponsesAzure, owner, "openai-compatibility", nil)), fallback)
+	}
 	for _, d := range []*neoPiDiscovery{sakanaDiscovery, abliterationDiscovery, bedrockMantleDiscovery} {
 		if !d.serves(a) {
 			continue
 		}
-		owner := strings.TrimSpace(a.Attributes["compat_name"])
-		if owner == "" {
-			owner = strings.TrimSpace(a.Provider)
-		}
 		models := s.registerNeoPiDiscovered(d, a)
-		byID := make(map[string]*ModelInfo, len(models))
 		for _, model := range models {
 			model.OwnedBy = owner
-			byID[model.ID] = model
 		}
-		// Configured client-facing aliases ride on the canonical NeoPi rows: the
-		// upstream id and its bytes stay NeoPi's, the proxy's routing name stays
-		// the operator's.
-		for _, configured := range fallback {
-			if configured == nil || configured.ID == configured.MetadataModelID || configured.MetadataModelID == "" || byID[configured.ID] != nil {
-				continue
-			}
-			canonical := byID[configured.MetadataModelID]
-			if canonical == nil {
-				continue
-			}
-			alias := *canonical
-			alias.NeoPi = canonical.NeoPi.Clone()
-			alias.ID = configured.ID
-			alias.MetadataModelID = canonical.ID
-			if configured.DisplayName != "" {
-				alias.DisplayName = configured.DisplayName
-			}
-			models = append(models, &alias)
-		}
-		return models
+		return withConfiguredAliases(models, fallback)
 	}
 	return fallback
+}
+
+// withConfiguredAliases adds the configured client-facing aliases to an
+// account's NeoPi rows: each rides on its canonical row, so the upstream id
+// and its bytes stay NeoPi's and the proxy's routing name stays the
+// operator's.
+func withConfiguredAliases(models, configured []*ModelInfo) []*ModelInfo {
+	byID := make(map[string]*ModelInfo, len(models))
+	for _, model := range models {
+		byID[model.ID] = model
+	}
+	for _, entry := range configured {
+		if entry == nil || entry.ID == entry.MetadataModelID || entry.MetadataModelID == "" || byID[entry.ID] != nil {
+			continue
+		}
+		canonical := byID[entry.MetadataModelID]
+		if canonical == nil {
+			continue
+		}
+		alias := *canonical
+		alias.NeoPi = canonical.NeoPi.Clone()
+		alias.ID = entry.ID
+		alias.MetadataModelID = canonical.ID
+		if entry.DisplayName != "" {
+			alias.DisplayName = entry.DisplayName
+		}
+		models = append(models, &alias)
+	}
+	return models
 }
 
 // umansModelsFor replaces the (empty) configured model list of an

@@ -1,10 +1,13 @@
 package executor
 
 import (
+	"encoding/json"
 	"math"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/cursorwire"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/openaiwire"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 	"github.com/tidwall/gjson"
@@ -52,11 +55,12 @@ func neoPiResponsesUsage(event []byte) (usage.Detail, bool) {
 }
 
 // restoreResponsesSourceFields puts back the request fields NeoPi's stream
-// options carry and the Codex-shaped translation drops: sampling, the output
-// limit and an explicit reasoning summary (including null).
+// options carry and the Codex-shaped translation drops: sampling, the
+// presence penalty, the output limit and an explicit reasoning summary
+// (including null).
 func restoreResponsesSourceFields(source, body []byte) []byte {
 	root := gjson.ParseBytes(source)
-	for _, path := range []string{"temperature", "top_p", "max_output_tokens"} {
+	for _, path := range []string{"temperature", "top_p", "presence_penalty", "max_output_tokens"} {
 		if value := root.Get(path); value.Type == gjson.Number && !gjson.GetBytes(body, path).Exists() {
 			if next, err := sjson.SetRawBytes(body, path, []byte(value.Raw)); err == nil {
 				body = next
@@ -77,7 +81,11 @@ func restoreResponsesSourceFields(source, body []byte) []byte {
 
 // restoreNeoPiSourceIntent removes translator-only defaults while retaining
 // fields and native user history explicitly supplied by a Responses client.
-func restoreNeoPiSourceIntent(from sdktranslator.Format, source []byte, conversation *openaiwire.Context, options *openaiwire.Options) {
+// A chat client reaches NeoPi's gateway as its own parse of the chat body, so
+// the Codex translation's chat defaults are undone too. resolvedModel is the
+// model the request runs as after alias resolution; a thinking suffix there
+// (an alias such as muse-smart -> muse-spark-1.3(high)) is explicit intent.
+func restoreNeoPiSourceIntent(from sdktranslator.Format, source []byte, resolvedModel string, conversation *openaiwire.Context, options *openaiwire.Options) {
 	if from == sdktranslator.FormatOpenAIResponse {
 		options.Include = nil
 		for _, value := range gjson.GetBytes(source, "include").Array() {
@@ -97,5 +105,64 @@ func restoreNeoPiSourceIntent(from sdktranslator.Format, source []byte, conversa
 		}
 		options.Include = kept
 	}
+	if from == sdktranslator.FormatOpenAI {
+		restoreChatSourceIntent(source, resolvedModel, conversation, options)
+	}
 	conversation.Input = openaiwire.NormalizeConstructedUserMessages(conversation.Input)
+}
+
+// restoreChatSourceIntent replaces the chat-to-Codex translation with what
+// NeoPi's chat parse (openai-chat-server.ts parseRequest) produces: the
+// history as the chat server parses it (system messages as the context's
+// system prompt, every call and result kept for transformMessages to pair),
+// no reasoning effort unless the client named one, and a function tool
+// strict only by the client's own word.
+func restoreChatSourceIntent(source []byte, resolvedModel string, conversation *openaiwire.Context, options *openaiwire.Options) {
+	root := gjson.ParseBytes(source)
+	if parsed, err := cursorwire.ParseOpenAIChat(source, func(string) string { return "" }); err == nil {
+		conversation.Input = openaiwire.ChatServerItems(parsed.Context.Messages)
+		conversation.SystemPrompts = parsed.Context.SystemPrompt
+	}
+	explicit := root.Get("reasoning_effort").Exists() || thinking.ParseSuffix(root.Get("model").String()).HasSuffix || thinking.ParseSuffix(resolvedModel).HasSuffix
+	if !explicit {
+		options.Effort, options.DisableReasoning = "", false
+	}
+	// The translation drops the sampling controls Codex rejects; NeoPi's chat
+	// parse keeps them, preferring max_completion_tokens over max_tokens.
+	number := func(paths ...string) *float64 {
+		for _, path := range paths {
+			if value := root.Get(path); value.Type == gjson.Number {
+				n := value.Float()
+				return &n
+			}
+		}
+		return nil
+	}
+	if value := number("temperature"); value != nil {
+		options.Temperature = value
+	}
+	if value := number("top_p"); value != nil {
+		options.TopP = value
+	}
+	if value := number("presence_penalty"); value != nil {
+		options.PresencePenalty = value
+	}
+	if value := number("max_completion_tokens", "max_tokens"); value != nil {
+		options.MaxTokens = value
+	}
+	declared := map[string]bool{}
+	for _, tool := range root.Get("tools").Array() {
+		if tool.Get("function.strict").Exists() {
+			declared[tool.Get("function.name").String()] = true
+		}
+	}
+	for i, tool := range conversation.Tools {
+		parsedTool := gjson.ParseBytes(tool)
+		if parsedTool.Get("type").String() != "function" || declared[parsedTool.Get("name").String()] || !parsedTool.Get("strict").Exists() {
+			continue
+		}
+		if stripped, err := sjson.DeleteBytes(tool, "strict"); err == nil {
+			conversation.Tools[i] = json.RawMessage(stripped)
+		}
+	}
 }

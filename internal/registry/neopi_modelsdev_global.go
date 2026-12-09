@@ -307,6 +307,13 @@ func neoPiModelsDevGlobalReferences(payload []byte) map[string]*NeoPiModel {
 	if rows == nil {
 		return nil
 	}
+	return neoPiReferencesByID(rows)
+}
+
+// neoPiReferencesByID is createModelsDevReferenceMap over mapped rows: one
+// per id, the larger context window, then the larger output limit, else the
+// first; the reference-isolated providers' rows left out.
+func neoPiReferencesByID(rows []*NeoPiModel) map[string]*NeoPiModel {
 	references := map[string]*NeoPiModel{}
 	for _, row := range rows {
 		if slices.Contains(neoPiReferenceIsolated, row.Provider) {

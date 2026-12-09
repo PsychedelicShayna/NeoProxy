@@ -85,8 +85,8 @@ func TestFactoryDroidDiscoveryFollowsAccountScope(t *testing.T) {
 	d.mu.Lock()
 	d.entries["factory-scope"] = &neoPiDiscoveryEntry{models: global, fetchedAt: now, scope: d.scopeOf(account("global"))}
 	d.mu.Unlock()
-	if models, stale := d.models(account("global"), now); stale || len(models) != 1 || models[0].ID != "global-only" {
-		t.Fatalf("same scope = (%v, stale %v), want the fresh cached listing", models, stale)
+	if models, stale := d.models(account("global"), now); stale || len(models) == 0 || models[0].ID != "global-only" {
+		t.Fatalf("same scope = (%v, stale %v), want the fresh cached listing first", models, stale)
 	}
 	models, stale := d.models(account("eu"), now)
 	if !stale {
@@ -96,6 +96,35 @@ func TestFactoryDroidDiscoveryFollowsAccountScope(t *testing.T) {
 		if model.ID == "global-only" {
 			t.Errorf("EU account served the global listing: %v", models)
 		}
+	}
+}
+
+// Every provider's served roster is the union of its listing and its known
+// catalog: a known model the listing leaves out (pulled from
+// discoverability, never announced, or not entitled to this account) stays
+// offered after the listed rows, and the listing's own row for an id wins.
+func TestNeoPiDiscoveryServesTheUnionOfListingAndKnownCatalog(t *testing.T) {
+	known := []*ModelInfo{
+		{ID: "listed", ContextLength: 1, NeoPi: &registry.NeoPiModel{ID: "listed"}},
+		{ID: "unannounced", ContextLength: 2, NeoPi: &registry.NeoPiModel{ID: "unannounced"}},
+	}
+	d := &neoPiDiscovery{provider: "union-test", ttl: time.Hour, retry: time.Minute,
+		bundled: func(*coreauth.Auth) []*ModelInfo { return known }, entries: map[string]*neoPiDiscoveryEntry{}}
+	now := time.Now()
+	d.entries["union-account"] = &neoPiDiscoveryEntry{fetchedAt: now, models: []*ModelInfo{
+		{ID: "listed", ContextLength: 100, NeoPi: &registry.NeoPiModel{ID: "listed"}},
+		{ID: "new-from-listing", NeoPi: &registry.NeoPiModel{ID: "new-from-listing"}},
+	}}
+	models, _ := d.models(&coreauth.Auth{ID: "union-account"}, now)
+	var ids []string
+	for _, model := range models {
+		ids = append(ids, model.ID)
+	}
+	if fmt.Sprint(ids) != "[listed new-from-listing unannounced]" {
+		t.Fatalf("roster = %v, want the listing followed by the known model it omitted", ids)
+	}
+	if models[0].ContextLength != 100 {
+		t.Errorf("listed row context = %d, want the listing's 100", models[0].ContextLength)
 	}
 }
 

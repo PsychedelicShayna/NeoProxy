@@ -73,18 +73,44 @@ func deepEqualsWithout(a, b object, omit map[string]bool) bool {
 }
 
 var (
-	chainTopLevelExclude = map[string]bool{"input": true, "client_metadata": true, "service_tier": true}
-	itemLifecycleExclude = map[string]bool{"status": true}
-	replayItemExclude    = map[string]bool{"status": true, "id": true}
+	// chainTopLevelExclude is TOP_LEVEL_EXCLUDE_MAP; codexChainTopLevelExclude
+	// adds the Codex provider's additionalTopLevelExcludeMap.
+	chainTopLevelExclude      = map[string]bool{"input": true, "client_metadata": true}
+	codexChainTopLevelExclude = map[string]bool{"input": true, "client_metadata": true, "service_tier": true}
+	itemLifecycleExclude      = map[string]bool{"status": true}
+	replayItemExclude         = map[string]bool{"status": true, "id": true}
 )
 
-// deltaInput is buildResponsesDeltaInput: the items appended beyond the
-// previous request plus its response, or nil when the chain must break.
-func deltaInput(previous object, previousItems []object, current object) []object {
+// DeltaInput is buildResponsesDeltaInput for the platform Responses provider:
+// the input items current appends beyond previous's input plus the previous
+// response's replay-sanitized output items, or nil when the request options
+// differ or the history mutated and the chain must break.
+func DeltaInput(previous json.RawMessage, previousItems []json.RawMessage, current json.RawMessage) []json.RawMessage {
+	if len(previous) == 0 {
+		return nil
+	}
+	prior := make([]object, len(previousItems))
+	for i, item := range previousItems {
+		prior[i] = parseObject(item)
+	}
+	delta := deltaInput(parseObject(previous), prior, parseObject(current), chainTopLevelExclude)
+	if delta == nil {
+		return nil
+	}
+	out := make([]json.RawMessage, len(delta))
+	for i, item := range delta {
+		out[i] = item.bytes()
+	}
+	return out
+}
+
+// deltaInput is buildResponsesDeltaInput with topExclude as the top-level
+// option keys left out of the comparison.
+func deltaInput(previous object, previousItems []object, current object, topExclude map[string]bool) []object {
 	if previous == nil || !previous.get("input").IsArray() || !current.get("input").IsArray() {
 		return nil
 	}
-	if !deepEqualsWithout(previous, current, chainTopLevelExclude) {
+	if !deepEqualsWithout(previous, current, topExclude) {
 		return nil
 	}
 	prior := append(parseItems(previous.get("input")), previousItems...)
@@ -152,7 +178,7 @@ func chainedBody(state *transportState, body object) object {
 	if ultrafast(state.lastRequest) != ultrafast(body) {
 		return body
 	}
-	if delta := deltaInput(state.lastRequest, state.lastResponseItems, body); len(delta) > 0 && state.lastResponseID != "" {
+	if delta := deltaInput(state.lastRequest, state.lastResponseItems, body, codexChainTopLevelExclude); len(delta) > 0 && state.lastResponseID != "" {
 		chained := append(object(nil), body...)
 		chained.set("previous_response_id", jsjson.Marshal(state.lastResponseID))
 		chained.set("input", itemsJSON(delta))

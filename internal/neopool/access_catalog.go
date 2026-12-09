@@ -4,6 +4,7 @@ import (
 	"regexp"
 	"strings"
 
+	azureauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/azure"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/cloudflare"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/gitlabduo"
 	kiloauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/kilo"
@@ -11,6 +12,7 @@ import (
 	umansauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/umans"
 	zaiauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/zai"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/openaiwire"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
@@ -193,10 +195,14 @@ func (s *ProviderSubscription) at(site string) *ProviderSubscription {
 // (management StartOAuthV8: claude, codex, antigravity, kimi, xai, grok-build, devin, meta, zai, cursor, nous-portal, factory-droid, github-copilot, gitlab-duo, gitlab-duo-agent).
 // gemini-cli, qwen and iflow have no handler and are therefore key-only or absent.
 var providerCatalog = []ProviderInfo{
-	{ID: "codex", Name: "ChatGPT / Codex", Vendor: "OpenAI", Hue: 165, Chroma: providerChroma, Methods: []string{"subscription", "apiKey"},
+	{ID: "codex", Name: "ChatGPT / Codex", Vendor: "OpenAI", Hue: 165, Chroma: providerChroma, Methods: []string{"subscription"},
 		Subscription: &ProviderSubscription{Flow: "browser", Modes: []string{"browser", "device"}, Note: "Use OpenAI's browser sign-in, or enter a device code on OpenAI's verification page. NeoProxy keeps the sign-in refreshed."},
-		APIKey:       &ProviderAPIKey{Style: "openai", BaseURL: "https://api.openai.com/v1", KeyHint: "sk-...", GetKeyURL: "https://platform.openai.com/api-keys"},
 		Plans:        chatGPTPlans, engine: "codex"},
+	// An OpenAI Platform API key is NeoPi's first-party `openai` provider, not
+	// a Codex subscription: its own catalog, endpoint and chaining.
+	{ID: "openai", Name: "OpenAI", Vendor: "OpenAI", Hue: 165, Chroma: providerChroma, Methods: []string{"apiKey"},
+		APIKey: &ProviderAPIKey{Style: "openai", BaseURL: "https://api.openai.com/v1", KeyHint: "sk-... (not checked before it is added)", GetKeyURL: "https://platform.openai.com/api-keys"},
+		Plans:  []ProviderPlan{}, engine: "openai"},
 	{ID: "claude", Name: "Claude", Vendor: "Anthropic", Hue: 45, Chroma: providerChroma, Methods: []string{"subscription", "apiKey"},
 		Subscription: browser("Opens Anthropic's sign-in in a new tab. If this page doesn't continue after you approve, copy the address your browser ends up on and paste it here. NeoProxy keeps the sign-in refreshed."),
 		APIKey:       &ProviderAPIKey{Style: "anthropic", BaseURL: "https://api.anthropic.com", KeyHint: "sk-ant-...", GetKeyURL: "https://console.anthropic.com/settings/keys"},
@@ -463,6 +469,19 @@ var providerCatalog = []ProviderInfo{
 			{ID: "gatewayId", Label: "AI Gateway ID", Placeholder: "default", Hint: "The name of the gateway under AI → AI Gateway."},
 		},
 		Plans: []ProviderPlan{}},
+	// Azure OpenAI: NeoPi's azure provider. NeoPi reads the resource, API
+	// version and deployment map from AZURE_OPENAI_*; each account here keeps
+	// its own. The key is not checked before it is added (no validate hook).
+	{ID: azureauth.Provider, Name: "Azure OpenAI", Vendor: "Microsoft", Hue: 230, Chroma: providerChroma, Methods: []string{"apiKey"},
+		APIKey: openAIKey(openaiwire.AzureResourceBaseURL("<resource>"), "Azure OpenAI key (not checked before it is added)", "https://portal.azure.com/#view/Microsoft_Azure_ProjectOxford/CognitiveServicesHub/~/OpenAI"),
+		Fields: []ProviderField{
+			{ID: "resource", Label: "Azure OpenAI resource", Placeholder: "my-resource",
+				Hint: "The resource name in https://my-resource.openai.azure.com. An administrator may enter a full endpoint instead, such as https://my-resource.cognitiveservices.azure.com/openai/v1."},
+			{ID: "apiVersion", Label: "API version", Placeholder: openaiwire.DefaultAzureAPIVersion, Hint: "Leave blank for v1.", Optional: true},
+			{ID: "deployments", Label: "Deployments", Placeholder: "gpt-5.5=my-gpt-55, gpt-4.1=prod-41",
+				Hint: "Model=deployment pairs for deployments not named after their model. Models not listed use their own name.", Optional: true},
+		},
+		Plans: []ProviderPlan{}},
 	// A LiteLLM proxy (NeoPi treats it as a proxy, not a local server): an
 	// administrator names its address, and NeoPi's login asks for a master or
 	// virtual key without checking it.
@@ -575,8 +594,10 @@ func catalogProviderID(engineProvider, compatName string) string {
 		return "custom"
 	}
 	switch id := strings.ToLower(strings.TrimSpace(engineProvider)); id {
-	case "codex", "openai", "openai-codex", "chatgpt":
+	case "codex", "openai-codex", "chatgpt":
 		return "codex"
+	case "openai":
+		return "openai"
 	case "claude", "anthropic", "claude-code":
 		return "claude"
 	case "gemini", "gemini-cli", "google", "vertex", "gemini-interactions", "aistudio", "google-gemini":

@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"strings"
 
+	azureauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/azure"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/gitlabduo"
 	umansauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/umans"
 	zaiauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/zai"
@@ -340,9 +341,10 @@ func (s *Service) registerExecutorForAuth(a *coreauth.Auth, forceReplace bool) {
 			s.coreManager.RegisterExecutor(executor.NewZaiExecutor(compatProviderKey, cfg))
 			return
 		}
-		if registry.ResponsesProviderForBaseURL(a.Attributes["base_url"]) != "" {
+		if azure := azureauth.IsCompatName(a.Attributes["compat_name"]); azure || registry.ResponsesProviderForBaseURL(a.Attributes["base_url"]) != "" {
 			// NeoPi serves Sakana and Abliteration keys (and keys at Meta's Model
-			// API address) itself, over its generic openai-responses transport.
+			// API address) itself, over its generic openai-responses transport,
+			// and Azure OpenAI keys over its Azure variant of it.
 			if !forceReplace {
 				if existing, ok := s.coreManager.Executor(compatProviderKey); ok {
 					if responses, isResponses := existing.(*executor.NeoPiResponsesExecutor); isResponses && responses.UsesConfig(cfg) {
@@ -350,7 +352,10 @@ func (s *Service) registerExecutorForAuth(a *coreauth.Auth, forceReplace bool) {
 					}
 				}
 			}
-			s.coreManager.RegisterExecutor(executor.NewNeoPiResponsesExecutor(compatProviderKey, cfg))
+			responses := executor.NewNeoPiResponsesExecutor(compatProviderKey, cfg)
+			// NeoPi's gateway serves Azure through streamSimple.
+			responses.StreamSimple = azure
+			s.coreManager.RegisterExecutor(responses)
 			return
 		}
 		if gitlabduo.IsBaseURL(a.Attributes["base_url"]) {
@@ -430,6 +435,12 @@ func (s *Service) registerExecutorForAuth(a *coreauth.Auth, forceReplace bool) {
 		s.coreManager.RegisterExecutor(executor.NewGitLabDuoAgentExecutor(cfg))
 	case "meta":
 		s.coreManager.RegisterExecutor(executor.NewNeoPiResponsesExecutor("meta", cfg))
+	case "openai":
+		// NeoPi's gateway serves its first-party OpenAI provider through
+		// streamSimple, the previous_response_id chain included.
+		openai := executor.NewNeoPiResponsesExecutor("openai", cfg)
+		openai.StreamSimple = true
+		s.coreManager.RegisterExecutor(openai)
 	case "cursor":
 		s.coreManager.RegisterExecutor(executor.NewCursorExecutor(cfg))
 	case "nous-portal":

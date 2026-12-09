@@ -41,7 +41,7 @@ type route struct {
 // key paths; the rest are OpenAI-compatible entries with fixed base URLs, except
 // the self-hosted Marineris gateway whose address comes from the profile.
 var apiKeyRoutes = map[string]route{
-	"openai":             {target: "codex"},
+	"openai":             {target: "openai"},
 	"anthropic":          {target: "claude"},
 	"google":             {target: "gemini"},
 	"xai":                {target: "xai"},

@@ -68,3 +68,6 @@ func bunHash(input []byte) uint64 {
 func bunHash36(value string) string {
 	return strconv.FormatUint(bunHash([]byte(value)), 36)
 }
+
+// BunHash36 is Bun.hash(value).toString(36).
+func BunHash36(value string) string { return bunHash36(value) }

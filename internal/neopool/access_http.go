@@ -14,9 +14,11 @@ import (
 	"strings"
 
 	"github.com/gin-gonic/gin"
+	azureauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/azure"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/cloudflare"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/snowflake"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/neo"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/openaiwire"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	log "github.com/sirupsen/logrus"
@@ -310,6 +312,31 @@ func compatSlug(text string) string {
 	return slug
 }
 
+// azureResourceName is an Azure resource name: letters, digits and inner
+// hyphens.
+var azureResourceName = regexp.MustCompile(`^[A-Za-z0-9](?:[A-Za-z0-9-]{0,62}[A-Za-z0-9])?$`)
+
+// azureEndpoint is the base URL an Azure account's resource field names:
+// a resource name's address (resolveAzureConfig), or a full endpoint, which
+// only an administrator may enter.
+func azureEndpoint(resource string) (base string, adminOnly bool, err error) {
+	resource = strings.TrimSpace(resource)
+	if resource == "" {
+		return "", false, accessErr(http.StatusBadRequest, "Enter the Azure OpenAI resource name.")
+	}
+	if !strings.Contains(resource, "://") {
+		if !azureResourceName.MatchString(resource) {
+			return "", false, accessErr(http.StatusBadRequest, "Enter the Azure OpenAI resource name, such as my-resource, or a full https:// endpoint.")
+		}
+		return openaiwire.AzureResourceBaseURL(resource), false, nil
+	}
+	u, errParse := url.Parse(resource)
+	if errParse != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return "", true, accessErr(http.StatusBadRequest, "Enter a valid Azure OpenAI endpoint, such as https://my-resource.openai.azure.com/openai/v1.")
+	}
+	return strings.TrimRight(resource, "/"), true, nil
+}
+
 // compatName picks the openai-compatibility entry for a key: the catalogue ID
 // for known providers, and custom-<label or host> for custom servers, with a
 // numeric suffix when that name already points at another upstream.
@@ -413,6 +440,7 @@ func (h *HTTP) AddAPIKey(ctx context.Context, p neo.Principal, req APIKeyRequest
 	if len(key) > 16384 || strings.ContainsAny(key, " \r\n\t") {
 		return AccessItem{}, accessErr(http.StatusBadRequest, "The key contains spaces or line breaks. Paste only the key itself.")
 	}
+	var azureBase string
 	switch info.ID {
 	case snowflake.Provider:
 		// Requests go to the account the credential is bound to: NeoPi's
@@ -460,6 +488,19 @@ func (h *HTTP) AddAPIKey(ctx context.Context, p neo.Principal, req APIKeyRequest
 			return AccessItem{}, accessErr(http.StatusBadRequest, "Cloudflare AI Gateway ID is required")
 		}
 		key = cloudflare.Serialize(credential)
+	case azureauth.Provider:
+		// The account keeps what NeoPi reads from AZURE_OPENAI_*: the
+		// endpoint becomes its base URL, the API version and deployment map
+		// ride in the stored credential.
+		var adminOnly bool
+		if azureBase, adminOnly, err = azureEndpoint(req.Fields["resource"]); err != nil {
+			return AccessItem{}, err
+		}
+		if adminOnly && p.Role != neo.RoleAdmin {
+			return AccessItem{}, accessErr(http.StatusForbidden, "Only an administrator can add a server by URL, because NeoProxy will send requests to it.")
+		}
+		key = azureauth.Serialize(azureauth.Credential{APIKey: key, APIVersion: strings.TrimSpace(req.Fields["apiVersion"]),
+			Deployments: strings.TrimSpace(req.Fields["deployments"])})
 	}
 	if req.PlanID != "" && !validPlanID(info.ID, req.PlanID) {
 		return AccessItem{}, accessErr(http.StatusBadRequest, "planId %q is not a plan of %s.", req.PlanID, info.Name)
@@ -505,6 +546,9 @@ func (h *HTTP) AddAPIKey(ctx context.Context, p neo.Principal, req APIKeyRequest
 		} else {
 			preferred = regionChoice{}
 		}
+	}
+	if azureBase != "" {
+		base = azureBase
 	}
 	base, models, routes, err := validateCatalogKey(ctx, info, strings.TrimRight(base, "/"), preferred, key)
 	if err != nil {

@@ -108,3 +108,47 @@ func TestResponsesExclusionMatchesNeoPi(t *testing.T) {
 		}
 	}
 }
+
+// OpenAI's catalog is the union of every id the API announces and every known
+// model: a known model the listing leaves out (pulled from discoverability,
+// or never announced) stays servable, and an id no catalog knows yet is
+// offered too, keeping the listing's limits.
+func TestOpenAIDiscoveryIsTheUnionOfListingAndCatalog(t *testing.T) {
+	seeds := ResponsesSeed(ResponsesOpenAI)
+	if len(seeds) == 0 {
+		t.Fatal("no OpenAI catalog rows")
+	}
+	omitted := seeds[len(seeds)-1].ID
+	listed := []DiscoveredResponsesModel{{ID: seeds[0].ID}, {ID: "gpt-unannounced-preview", ContextLength: 512000, MaxCompletionTokens: 64000}}
+	rows := ResponsesNeoPiModels(ResponsesOpenAI, listed)
+	byID := map[string]NeoPiModel{}
+	for _, row := range rows {
+		byID[row.ID] = row
+	}
+	if len(rows) != len(seeds)+1 {
+		t.Fatalf("rows = %d, want every known model plus the new one (%d)", len(rows), len(seeds)+1)
+	}
+	if _, ok := byID[omitted]; !ok {
+		t.Errorf("known model %s left out of the listing was dropped", omitted)
+	}
+	added, ok := byID["gpt-unannounced-preview"]
+	if !ok {
+		t.Fatal("announced id missing from the catalog")
+	}
+	if added.ContextWindow != 512000 || added.MaxTokens != 64000 || added.Provider != ResponsesOpenAI || added.API != "openai-responses" {
+		t.Errorf("announced row = %+v", added)
+	}
+	if row := ResponsesNeoPiModel(ResponsesOpenAI, omitted, listed); row == nil {
+		t.Errorf("known model %s does not resolve for a request", omitted)
+	}
+}
+
+// The Responses catalog carries each row's token tariff, so usage on an
+// OpenAI key is priced, discovered rows built on a known row included.
+func TestResponsesRowsCarryTheirTariff(t *testing.T) {
+	row := ResponsesNeoPiModel(ResponsesOpenAI, "gpt-5.5", []DiscoveredResponsesModel{{ID: "gpt-5.5"}})
+	cost, ok := row.TokenCost()
+	if !ok || cost != (NeoPiCost{Input: 5, Output: 30, CacheRead: 0.5}) {
+		t.Fatalf("gpt-5.5 tariff = %+v (priced %v)", cost, ok)
+	}
+}

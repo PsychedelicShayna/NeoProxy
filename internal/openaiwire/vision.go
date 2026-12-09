@@ -72,17 +72,49 @@ func withoutImages(content gjson.Result) (json.RawMessage, bool) {
 }
 
 // NormalizeConstructedUserMessages removes the message type introduced by
-// protocol translation for constructed user turns. Native Responses history
-// must not pass through this conversion.
+// protocol translation for constructed user turns, and gives each of their
+// images convertResponsesInputContent's shape: an unset detail is "auto".
+// Native Responses history must not pass through this conversion.
 func NormalizeConstructedUserMessages(items []json.RawMessage) []json.RawMessage {
 	out := make([]json.RawMessage, len(items))
 	for i, item := range items {
 		out[i] = item
-		if gjson.GetBytes(item, "type").String() == "message" && gjson.GetBytes(item, "role").String() == "user" && !gjson.GetBytes(item, "id").Exists() {
-			if next, err := sjson.DeleteBytes(item, "type"); err == nil {
-				out[i] = next
+		if gjson.GetBytes(item, "type").String() != "message" || gjson.GetBytes(item, "role").String() != "user" || gjson.GetBytes(item, "id").Exists() {
+			continue
+		}
+		next, err := sjson.DeleteBytes(item, "type")
+		if err != nil {
+			continue
+		}
+		if content := gjson.GetBytes(next, "content"); content.IsArray() {
+			parts := make([]json.RawMessage, 0, len(content.Array()))
+			changed := false
+			for _, part := range content.Array() {
+				if part.Get("type").String() != "input_image" {
+					parts = append(parts, json.RawMessage(part.Raw))
+					continue
+				}
+				detail := part.Get("detail").String()
+				if detail == "" {
+					detail = "auto"
+				}
+				fields := []jsjson.Field{{Name: "type", Value: jsjson.Marshal("input_image")}, {Name: "detail", Value: jsjson.Marshal(detail)}}
+				part.ForEach(func(key, value gjson.Result) bool {
+					if name := key.String(); name != "type" && name != "detail" {
+						fields = append(fields, jsjson.Field{Name: name, Value: json.RawMessage(value.Raw)})
+					}
+					return true
+				})
+				parts = append(parts, jsjson.Object(fields...))
+				changed = true
+			}
+			if changed {
+				if replaced, errSet := sjson.SetRawBytes(next, "content", jsjson.Marshal(parts)); errSet == nil {
+					next = replaced
+				}
 			}
 		}
+		out[i] = next
 	}
 	return out
 }

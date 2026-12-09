@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	awsauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/aws"
+	azureauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/azure"
 	metaauth "github.com/router-for-me/CLIProxyAPI/v8/internal/auth/meta"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/openaiwire"
@@ -96,15 +97,22 @@ func (e NeoPiResponsesExecutor) ForAPIKey() cliproxyauth.ProviderExecutor {
 func (e *NeoPiResponsesExecutor) SupportsApplyPatch() bool { return e != nil }
 
 // neoPiResponsesProviderOf resolves the NeoPi provider an auth is served as:
-// a Meta sign-in is Muse Code, a Meta key is the Model API, and a key at a
-// Sakana or Abliteration address is that gateway. The empty string is a
-// provider this executor has no catalog for.
+// a Meta sign-in is Muse Code, a Meta key is the Model API, an OpenAI key is
+// the first-party OpenAI provider, an `azure` openai-compatibility entry is
+// Azure OpenAI, and a key at a Sakana or Abliteration address is that
+// gateway. The empty string is a provider this executor has no catalog for.
 func neoPiResponsesProviderOf(identifier string, auth *cliproxyauth.Auth) string {
 	if identifier == "meta" || auth != nil && strings.EqualFold(strings.TrimSpace(auth.Provider), "meta") {
 		if auth != nil && (auth.AuthKind() == cliproxyauth.AuthKindOAuth || extractDCAToken(auth) != "") && !cliproxyauth.IsConfigAPIKeyAuth(auth) {
 			return registry.ResponsesMuseCode
 		}
 		return registry.ResponsesMeta
+	}
+	if identifier == registry.ResponsesOpenAI || auth != nil && strings.EqualFold(strings.TrimSpace(auth.Provider), registry.ResponsesOpenAI) {
+		return registry.ResponsesOpenAI
+	}
+	if auth != nil && azureauth.IsCompatName(auth.Attributes["compat_name"]) {
+		return registry.ResponsesAzure
 	}
 	if auth != nil {
 		if provider := registry.ResponsesProviderForBaseURL(auth.Attributes["base_url"]); provider != "" {
@@ -138,7 +146,26 @@ func neoPiResponsesCredsOf(identifier string, auth *cliproxyauth.Auth) (baseURL,
 	if registry.ResponsesProviderForBaseURL(baseURL) == registry.ResponsesBedrockMantle {
 		token = awsauth.BearerToken(token)
 	}
+	if azureauth.IsCompatName(auth.Attributes["compat_name"]) {
+		credential, _ := azureauth.ParseCredential(token)
+		token = credential.APIKey
+	}
 	return baseURL, token
+}
+
+// neoPiAzureEndpoint is where an Azure account's requests go: its base URL
+// and the API version and deployment map its credential carries.
+func neoPiAzureEndpoint(auth *cliproxyauth.Auth) openaiwire.AzureEndpoint {
+	if auth == nil {
+		return openaiwire.AzureEndpoint{}
+	}
+	key := strings.TrimSpace(auth.Attributes["api_key"])
+	if key == "" {
+		key, _ = auth.Metadata["api_key"].(string)
+	}
+	credential, _ := azureauth.ParseCredential(key)
+	return openaiwire.AzureEndpoint{BaseURL: strings.TrimRight(strings.TrimSpace(auth.Attributes["base_url"]), "/"),
+		APIVersion: credential.APIVersion, Deployments: openaiwire.ParseAzureDeploymentMap(credential.Deployments)}
 }
 
 func (e *NeoPiResponsesExecutor) neoPiResponsesCreds(auth *cliproxyauth.Auth) (baseURL, token string) {
@@ -146,6 +173,12 @@ func (e *NeoPiResponsesExecutor) neoPiResponsesCreds(auth *cliproxyauth.Auth) (b
 		return e.binding.model.BaseURL, e.binding.token
 	}
 	return neoPiResponsesCredsOf(e.Identifier(), auth)
+}
+
+// neoPiResponsesAPI reports whether a catalog API runs on this executor:
+// the generic Responses API, or Azure's variant of it.
+func neoPiResponsesAPI(api string) bool {
+	return api == "openai-responses" || api == openaiwire.AzureAPI
 }
 
 // neoPiResponsesModel returns the NeoPi model a chat request runs on: the
@@ -159,12 +192,12 @@ func (e *NeoPiResponsesExecutor) neoPiResponsesModel(auth *cliproxyauth.Auth, re
 	}
 	provider := e.neoPiResponsesProvider(auth)
 	var model *registry.NeoPiModel
-	if info, ok := cliproxyauth.ResolvedModelInfo(req); ok && info != nil && info.NeoPi != nil && info.NeoPi.API == "openai-responses" {
+	if info, ok := cliproxyauth.ResolvedModelInfo(req); ok && info != nil && info.NeoPi != nil && neoPiResponsesAPI(info.NeoPi.API) {
 		model = info.NeoPi.Clone()
 	} else if provider != "" {
 		model = registry.ResponsesNeoPiModel(provider, thinking.ParseSuffix(req.Model).ModelName, nil)
 	}
-	if model == nil || model.Compat == nil || model.API != "openai-responses" {
+	if model == nil || model.Compat == nil || !neoPiResponsesAPI(model.API) {
 		return nil
 	}
 	if provider != "" {
@@ -184,9 +217,14 @@ func (e *NeoPiResponsesExecutor) PrepareRequest(req *http.Request, auth *cliprox
 		return nil
 	}
 	_, token := e.neoPiResponsesCreds(auth)
-	if strings.TrimSpace(token) != "" {
+	switch {
+	case e.neoPiResponsesProvider(auth) == registry.ResponsesAzure:
+		// The AzureOpenAI SDK sends a key as `api-key`, never as a bearer.
+		req.Header.Del("Authorization")
+		req.Header.Set("api-key", token)
+	case strings.TrimSpace(token) != "":
 		req.Header.Set("Authorization", "Bearer "+token)
-	} else {
+	default:
 		req.Header.Del("Authorization")
 	}
 	if e.neoPiResponsesProvider(auth) == registry.ResponsesMuseCode {

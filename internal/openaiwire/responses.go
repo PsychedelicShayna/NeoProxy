@@ -30,6 +30,10 @@ type Context struct {
 	// assistant messages become completed output_text items rather than native
 	// replay. Set after FromResponses; false preserves native replay semantics.
 	ReconstructAssistantHistory bool
+	// ChatServerHistory marks reconstructed history from the chat server
+	// route, whose assistant turns are Chat Completions turns (opaque call
+	// ids). Set with ReconstructAssistantHistory for a non-Responses client.
+	ChatServerHistory bool
 	// NativeUserHistory preserves user/developer image references replayed from
 	// a Responses provider payload, bypassing the constructed-content vision
 	// guard. Set after FromResponses only for native Responses source history.
@@ -48,6 +52,7 @@ type Options struct {
 	SummarySet       bool
 	Temperature      *float64
 	TopP             *float64
+	PresencePenalty  *float64
 	MaxTokens        *float64
 	TextVerbosity    string
 	ServiceTier      string
@@ -117,6 +122,7 @@ func FromResponses(body []byte, model *registry.NeoPiModel) (Context, Options) {
 		return nil
 	}
 	opts.Temperature, opts.TopP, opts.MaxTokens = number("temperature"), number("top_p"), number("max_output_tokens")
+	opts.PresencePenalty = number("presence_penalty")
 	if verbosity := root.Get("text.verbosity"); verbosity.Type == gjson.String {
 		opts.TextVerbosity = verbosity.String()
 	}
@@ -266,7 +272,7 @@ func BuildResponses(model *registry.NeoPiModel, ctx Context, opts Options) json.
 	// replay reconstruction only when it also takes synthetic reasoning.
 	reasoningEnabled := resolveReasoningPolicy(model, opts, opts.ToolChoice, false).enabled
 	canReconstruct := !compat.FilterReasoningHistory || compat.AllowsSyntheticReasoningContentForToolCalls
-	input = buildInput(input, compat, ctx.ReconstructAssistantHistory, reasoningReplay{
+	input = buildInput(input, model, ctx, reasoningReplay{
 		allTurns:  reasoningEnabled && compat.RequiresReasoningContentForAllAssistantTurns && canReconstruct,
 		toolCalls: reasoningEnabled && compat.RequiresReasoningContentForToolCalls && canReconstruct,
 	})
@@ -306,14 +312,7 @@ func BuildResponses(model *registry.NeoPiModel, ctx Context, opts Options) json.
 	if maxTokens, ok := outputTokens(model, opts.MaxTokens); ok {
 		params.set("max_output_tokens", jsjson.Marshal(maxTokens))
 	}
-	if compat.SupportsSamplingParams {
-		if opts.Temperature != nil {
-			params.set("temperature", jsjson.Marshal(*opts.Temperature))
-		}
-		if opts.TopP != nil {
-			params.set("top_p", jsjson.Marshal(*opts.TopP))
-		}
-	}
+	applySampling(&params, compat, opts)
 	if shouldSendServiceTier(opts.ServiceTier, model.Provider) {
 		params.set("service_tier", jsjson.Marshal(opts.ServiceTier))
 	}
@@ -428,6 +427,26 @@ func applyReasoning(params *object, policy reasoningPolicy, summary *string, map
 		fields = append(fields, jsjson.Field{Name: "summary", Value: jsjson.Marshal(value)})
 	}
 	params.set("reasoning", jsjson.Object(fields...))
+}
+
+// applySampling is withSupportedSamplingParams followed by
+// applyCommonResponsesSamplingParams' sampling: a model without sampling
+// takes none, the model's unsupported keys are dropped, and the presence
+// penalty also needs the penalty-and-stop capability.
+func applySampling(params *object, compat *registry.NeoPiCompat, opts Options) {
+	if !compat.SupportsSamplingParams {
+		return
+	}
+	set := func(key, name string, value *float64) {
+		if value != nil && !slices.Contains(compat.UnsupportedSamplingParams, key) {
+			params.set(name, jsjson.Marshal(*value))
+		}
+	}
+	set("temperature", "temperature", opts.Temperature)
+	set("topP", "top_p", opts.TopP)
+	if compat.SupportsPenaltyAndStopParams {
+		set("presencePenalty", "presence_penalty", opts.PresencePenalty)
+	}
 }
 
 // outputTokens is resolveOpenAIOutputTokenParam followed by
